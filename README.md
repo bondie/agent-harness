@@ -1015,6 +1015,68 @@ uv run harness-eval active-time SHOP-412                         # --idle 10, --
   its id becomes the reference and its reviewed cause the summary. A case names no commit or
   deployment, so `--commit` is still needed.
 
+### Langfuse traces
+
+Claude Code can export OpenTelemetry traces (`CLAUDE_CODE_ENHANCED_TELEMETRY_BETA`, a beta whose
+span names and attributes may still change) to [Langfuse](https://langfuse.com) v4. A ticket
+then spans several traces and sessions, the model calls carry no subagent type, and the wait for
+you between turns is missing. `langfuse-sync` ties them together:
+
+```bash
+uv run harness-eval langfuse-sync SHOP-412 --dry-run   # measure only; --json for JSON
+uv run harness-eval langfuse-sync SHOP-412             # also write the spans
+```
+
+- **Which traces:** those of the sessions the work markers name whose turn (the root span)
+  ended inside the session's window for the key ([Work markers](#work-markers)), so a turn in
+  which the lead's own Skill call writes the marker counts for the new key; a trace whose root
+  is not readable yet counts by its start. A trace counts for one ticket only, even when a
+  background agent works in it past the next marker. The sessions stay the Claude Code
+  sessions; the ticket is the tag `ticket:<KEY>`.
+- **Per agent:** model calls nested under an `Agent` call count for its subagent type, and so
+  does the work after a `SendMessage` that continued it (the target comes from the lead
+  transcript, else from the agent id on the spans). What cannot be resolved is
+  `subagent (unknown)`, never the lead. Progress summaries and prompt suggestions have their own
+  rows. The table shows model calls, model time, output tokens, cache reads and writes, the
+  cost at API list price (what Langfuse computes, not what a subscription bills), tool calls
+  and tool time (summed; `Agent` and `SendMessage` count as calls, their time is the subagent's).
+- **Totals:** wall time from the first span to the last, and the waiting for the person
+  (between turns): each gap in the lead transcript from a reply to your next prompt, without a
+  cap, minus the time in which a subagent's model or tool call ran (the playbook launches agents
+  in the background, so the lead's turn often ends while they work); the overlap is shown on its
+  own line. A piece left under 30 seconds between agent spans is noise, not a wait: it is
+  neither counted nor written. Agent hand-backs and other system messages are not prompts, a prompt queued while
+  the lead worked is no wait, and an answer to a question is not counted. A gap before the
+  session's first exported turn has no spans to subtract, so it stays out of the wait and gets
+  its own line. Permission checks
+  (`claude_code.tool.blocked_on_user`) are listed by decision source; only those you decided
+  (a source starting with `user`, such as `user_temporary`) count as waiting for you, shown next
+  to the wait between turns, not added to it.
+- **Written back:** per trace one `harness.ticket` span under its root, with the tag and the
+  per-agent summary of that trace, and one `harness.human_wait` span per wait, in the latest
+  trace of that session that began before it. Existing observations are not modified (the API
+  cannot), so a summary is frozen when it is written, and a trace that may still grow is held
+  back as still open for a later run: its root is not exported yet, its newest span ended less
+  than 5 minutes ago, or it launched or resumed an agent that has sent no task notification
+  since (unless that agent has been silent for an hour). A wait is written only once no late
+  agent span can split it: its own turn is readable, and every trace of its session that began
+  before the wait's prompt has a root and is not held back (the turn that prompt starts, such
+  as the retro's own, does not count). Still, run it when the ticket is finished.
+- **Idempotent:** span ids are deterministic, and Langfuse stores a span sent twice as two
+  observations, so a span is skipped when its id is read back from Langfuse or listed in
+  `$HARNESS_HOME/langfuse-sent.jsonl`, where each run records what Langfuse accepted. A re-run
+  on the same machine writes nothing even before Langfuse has ingested the first write; from
+  another machine it relies on the read-back, which lags about a second behind a write. When
+  Langfuse rejects part of a write, nothing is logged as sent, so a re-run before ingestion can
+  send the accepted part again. A span in that log is never sent again, even after it was
+  deleted in Langfuse; remove its line to resend it.
+- **Config:** `LANGFUSE_HOST`, `LANGFUSE_PUBLIC_KEY` and `LANGFUSE_SECRET_KEY`. Inside Claude Code
+  (the retro) only these work, set in the `env` of the settings: Claude Code does not pass
+  `OTEL_*` to the Bash tool. Outside Claude Code the host and the `Authorization=Basic …` entry
+  of the export settings also work (`OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` ending in
+  `/api/public/otel/v1/traces`, `OTEL_EXPORTER_OTLP_HEADERS`). Without either it stops with one
+  error line; an answer it cannot read or spans Langfuse rejects end in one error line too.
+
 ## Design decisions
 
 - **A plugin, not a project `.claude/` folder.** The same team works in every repository,
