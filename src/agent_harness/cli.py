@@ -21,7 +21,7 @@ from ticket_precedent.config import (
 from ticket_precedent.search import Searcher
 from ticket_precedent.store import Store
 
-from . import activetime, conformal, memory, prospective, team
+from . import activetime, conformal, langfuse, memory, prospective, team
 from .artifacts import (
     DISPOSITIONS,
     SOURCES,
@@ -225,6 +225,15 @@ def _team_commands(commands: argparse._SubParsersAction[argparse.ArgumentParser]
     )
     cmd.add_argument("--json", action="store_true", help="JSON instead of a line of text")
     cmd.set_defaults(handler=_active_time)
+
+    cmd = commands.add_parser(
+        "langfuse-sync",
+        help="tie a ticket's Claude Code traces in Langfuse together, per agent, and tag them",
+    )
+    cmd.add_argument("key", help="ticket key the work markers name")
+    cmd.add_argument("--dry-run", action="store_true", help="measure, but write no spans")
+    cmd.add_argument("--json", action="store_true", help="JSON instead of a table")
+    cmd.set_defaults(handler=_langfuse_sync)
 
     cmd = commands.add_parser("eval", help="errors of the exported estimates against the actuals")
     cmd.add_argument(
@@ -504,6 +513,18 @@ def _active_time(args: argparse.Namespace) -> int:
     print(f"active with a {minutes} min idle threshold: {by_idle} h")
     if not active.sessions:
         print("no work marker names it, so the lead session's and your time are missing")
+    return 0
+
+
+def _langfuse_sync(args: argparse.Namespace) -> int:
+    result = langfuse.run(args.key, os.environ, dry_run=args.dry_run)
+    if args.json:
+        print(json.dumps(result.as_json(), indent=2, ensure_ascii=False))
+        return 0
+    if not result.traces:
+        print(f"{args.key}: no trace in Langfuse; no work marker names it or nothing was exported")
+        return 0
+    print(langfuse.table(result), end="")
     return 0
 
 

@@ -11,6 +11,14 @@ argument (ask if missing). Run it once the time is logged; half-logged time misl
 
 ## 1. Collect the facts
 
+First run `harness-eval langfuse-sync <KEY>` (how to run `harness-eval` is below) and keep its
+table as facts: per agent the model and tool time, tokens and cost; the waiting for the person
+between turns (with the time agents worked in those gaps on its own line) and on permission
+prompts the person decided; and the permission checks by decision source, which are mostly
+automatic and are not the person's time. When it answers that Langfuse is not configured, skip
+this without mentioning it. When its table reports traces or waits still open, run the same
+command once more at the end of the retro, so they are written too.
+
 Start from `~/.claude/agent-harness/tickets/<KEY>/` (under `$HARNESS_HOME` when set): the
 reports (`<agent>.<NN>.md`, listed in `index.jsonl`), the structured blocks (`analysis.json`,
 `estimate.json`, `review.json`, `implementation.json`) and `gates.json`. Each review round
