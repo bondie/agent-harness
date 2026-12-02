@@ -7,7 +7,9 @@ sessions and the windows in which they worked on a ticket. This module reads the
 attributes each model call and tool call to the lead or the subagent it ran for, measures the
 waits for the person from the lead transcripts (minus the time subagents worked in them), and
 adds new spans to the traces: one `harness.ticket` per trace, tagged `ticket:<KEY>`, and one
-`harness.human_wait` per wait. Existing observations cannot be changed, so a summary is frozen at
+`harness.human_wait` per wait. Each trace with a `harness.ticket` span also gets a categorical
+score `ticket` = `<KEY>`, which the Langfuse UI can filter on (it lists trace tags only from the
+root, which cannot be changed). Existing observations cannot be changed, so a summary is frozen at
 the run that wrote it: a trace that may still grow is held back for a later run. Langfuse does
 not upsert by span id, so a span is sent only when its id is neither read back nor in the local
 log of sent spans; it carries its trace's session id, because the read by session does not
@@ -35,6 +37,10 @@ from .artifacts import harness_home
 
 OTLP_PATH = "/api/public/otel/v1/traces"
 OBSERVATIONS_PATH = "/api/public/v2/observations"
+SCORES_PATH = "/api/public/scores"
+SCORES_READ_PATH = "/api/public/v3/scores"
+SCORE_NAME = "ticket"
+SCORE_PAGE_SIZE = 100
 FIELDS = "core,basic,usage,model,metadata"
 PAGE_SIZE = 1000
 NOT_CONFIGURED = (
@@ -56,6 +62,7 @@ EXECUTION = "claude_code.tool.execution"
 BLOCKED = "claude_code.tool.blocked_on_user"
 SPAWNING_TOOLS = {"Agent", "SendMessage"}
 WAIT_LABEL = "waiting for the person (between turns)"
+AWAY_LABEL = f"away (gaps over {activetime.AWAY_SECONDS / 60:g} min)"
 PERSON_SOURCE = "user"
 MIN_WAIT_SECONDS = 1.0
 # Pieces left between two agent spans are noise, not a wait for the person.
@@ -112,6 +119,22 @@ class Span:
     attributes: dict[str, str | list[str]]
 
 
+@dataclass(frozen=True)
+class Score:
+    score_id: str
+    trace: str
+    ticket: str
+
+    def body(self) -> dict[str, str]:
+        return {
+            "id": self.score_id,
+            "traceId": self.trace,
+            "name": SCORE_NAME,
+            "value": self.ticket,
+            "dataType": "CATEGORICAL",
+        }
+
+
 @dataclass
 class Result:
     ticket: str
@@ -126,10 +149,15 @@ class Result:
     permission_checks: dict[str, dict[str, float]]
     traces: int
     open_traces: int
+    rootless_traces: int
     sessions: int
     spans: int
     spans_there: int
+    scores: int
+    scores_there: int
     open_waits: int
+    away_gaps: int
+    away_seconds: float
     before_first_turn: int
     before_first_turn_seconds: float
     dry_run: bool
@@ -172,11 +200,27 @@ def connect(settings: Config) -> httpx.Client:
 
 def fetch(client: httpx.Client, session: str) -> list[Observation]:
     """Every observation of a session, page by page."""
-    found: list[Observation] = []
     params: dict[str, str | int] = {"sessionId": session, "limit": PAGE_SIZE, "fields": FIELDS}
+    return pages(client, OBSERVATIONS_PATH, params)
+
+
+def score_ids(client: httpx.Client, ticket: str) -> set[str]:
+    """The ids of the `ticket` scores Langfuse already holds for the key."""
+    params: dict[str, str | int] = {
+        "name": SCORE_NAME,
+        "dataType": "CATEGORICAL",
+        "value": ticket,
+        "limit": SCORE_PAGE_SIZE,
+    }
+    return {str(score.get("id")) for score in pages(client, SCORES_READ_PATH, params)}
+
+
+def pages(client: httpx.Client, path: str, params: dict[str, str | int]) -> list[dict[str, Any]]:
+    """Every item of a paged list, following `meta.cursor` until it is missing or repeats."""
+    found: list[dict[str, Any]] = []
     cursors: set[str] = set()
     while True:
-        response = client.get(OBSERVATIONS_PATH, params=params)
+        response = client.get(path, params=params)
         response.raise_for_status()
         body = json_object(response)
         found += [item for item in body.get("data") or [] if isinstance(item, dict)]
@@ -223,8 +267,24 @@ def send(client: httpx.Client, spans: list[Span]) -> None:
     raise AnswerError(f"rejected {partial['rejectedSpans']} of {len(spans)} spans: {reason}")
 
 
+def send_scores(client: httpx.Client, scores: list[Score]) -> None:
+    """Post the scores; a 207 answer reports rejected scores and is an error."""
+    response = client.post(SCORES_PATH, json=[score.body() for score in scores])
+    response.raise_for_status()
+    if response.status_code != httpx.codes.MULTI_STATUS:
+        return
+    body = json_object(response)
+    errors = [error for error in body.get("errors") or [] if isinstance(error, dict)] or [{}]
+    reason = " ".join(str(errors[0].get("message") or "no reason given").split())
+    raise AnswerError(f"rejected {body.get('rejected')} of {len(scores)} scores: {reason}")
+
+
 def sent_ids(path: Path) -> set[str]:
-    return {str(entry["span"]) for entry in activetime.json_lines(path) if entry.get("span")}
+    return {
+        str(entry.get("span") or entry.get("score"))
+        for entry in activetime.json_lines(path)
+        if entry.get("span") or entry.get("score")
+    }
 
 
 def record_sent(path: Path, spans: list[Span], ticket: str, now: float) -> None:
@@ -234,6 +294,15 @@ def record_sent(path: Path, spans: list[Span], ticket: str, now: float) -> None:
         for span in spans:
             entry = {"span": span.span_id, "trace": span.trace, "name": span.name}
             log.write(json.dumps(entry | {"ticket": ticket, "at": at}) + "\n")
+
+
+def record_scores(path: Path, scores: list[Score], now: float) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    at = activetime.stamp(now)
+    with path.open("a", encoding="utf-8") as log:
+        for score in scores:
+            entry = {"score": score.score_id, "trace": score.trace, "name": SCORE_NAME}
+            log.write(json.dumps(entry | {"ticket": score.ticket, "at": at}) + "\n")
 
 
 def attribute_value(observation: Observation, key: str) -> Any:
@@ -631,11 +700,16 @@ def sync(
         for trace in sorted(roots)
         if trace not in held
     ]
+    scores = [ticket_score(ticket, span.trace) for span in spans]
     readable = latest_root_ends(every_fetched)
     busy = agent_work(every, rows, trace_session)
     gaps: list[tuple[str, activetime.Interval]] = []
     early: list[tuple[str, activetime.Interval]] = []
+    away: list[tuple[str, activetime.Interval]] = []
     for session, gap in turn_gaps(windows):
+        if gap[1] - gap[0] > activetime.AWAY_SECONDS:
+            away.append((session, gap))
+            continue
         if wait_root(session, gap[0], roots, trace_session) is None:
             early.append((session, gap))
             continue
@@ -652,7 +726,7 @@ def sync(
     open_waits = 0
     for session, gap, (start, end) in waits:
         root = wait_root(session, start, roots, trace_session)
-        if root is None or not settled(session, gap, traces, trace_session, roots, held, readable):
+        if root is None or not settled(session, gap, traces, trace_session, held, readable):
             open_waits += 1
             continue
         spans.append(wait_span(ticket, session, root, start, end))
@@ -662,6 +736,13 @@ def sync(
     if new and not dry_run:
         send(client, new)
         record_sent(sent_log, new, ticket, moment)
+    known_scores = set(there)
+    if scores:
+        known_scores |= score_ids(client, ticket)
+    new_scores = [score for score in scores if score.score_id not in known_scores]
+    if new_scores and not dry_run:
+        send_scores(client, new_scores)
+        record_scores(sent_log, new_scores, moment)
     wall = time_range(every) or (0.0, 0.0)
     asked = [o for o in every if o.get("name") == BLOCKED]
     asked = [o for o in asked if str(attribute_value(o, "source")).startswith(PERSON_SOURCE)]
@@ -677,11 +758,16 @@ def sync(
         person_permission_seconds=sum(seconds(o) for o in asked),
         permission_checks=permission_checks(every),
         traces=len(traces),
-        open_traces=len(traces) - len(set(roots) - held),
+        open_traces=len(held),
+        rootless_traces=len(set(traces) - set(roots) - held),
         sessions=len({trace_session[trace] for trace in traces}),
         spans=len(new),
         spans_there=len(spans) - len(new),
+        scores=len(new_scores),
+        scores_there=len(scores) - len(new_scores),
         open_waits=open_waits,
+        away_gaps=len(away),
+        away_seconds=activetime.union(gap for _, gap in away),
         before_first_turn=len(early),
         before_first_turn_seconds=activetime.union(gap for _, gap in early),
         dry_run=dry_run,
@@ -693,20 +779,21 @@ def settled(
     gap: activetime.Interval,
     traces: Mapping[str, list[Observation]],
     trace_session: Mapping[str, str],
-    roots: Mapping[str, Observation],
     held: set[str],
     readable: Mapping[str, float],
 ) -> bool:
-    """Whether no span can still arrive that changes the gap: its own turn is readable, and every
-    trace of the session that began before the gap's end has a root and is not held back.
+    """Whether no span can still arrive that changes the gap: its own turn is readable, and no
+    trace of the session that began before the gap's end is held back.
 
-    The turn the gap's prompt starts is left out: its trace begins up to some 30 ms before the
-    prompt's record, so "before" means more than `ROOT_SLACK_SECONDS` before the end.
+    A trace without a root counts once it has been quiet for `IDLE_SECONDS` (it is held back
+    until then): a subagent's standalone model call never gets one. The turn the gap's prompt
+    starts is left out: its trace begins up to some 30 ms before the prompt's record, so "before"
+    means more than `ROOT_SLACK_SECONDS` before the end.
     """
     if gap[0] > readable.get(session, -math.inf) + ROOT_SLACK_SECONDS:
         return False
     return all(
-        trace in roots and trace not in held
+        trace not in held
         for trace, members in traces.items()
         if trace_session[trace] == session
         and (time_range(members) or (math.inf, math.inf))[0] < gap[1] - ROOT_SLACK_SECONDS
@@ -743,6 +830,10 @@ def latest_root_ends(observations: Iterable[Observation]) -> dict[str, float]:
         session = str(observation.get("sessionId"))
         found[session] = max(found.get(session, end), end)
     return found
+
+
+def ticket_score(ticket: str, trace: str) -> Score:
+    return Score(span_id(ticket, SCORE_NAME, trace), trace, ticket)
 
 
 def wait_span(ticket: str, session: str, root: Observation, start: float, end: float) -> Span:
@@ -879,15 +970,22 @@ def table(result: Result) -> str:
         "",
         f"wall time (first to last span): {minutes(result.wall_seconds)}",
         f"{WAIT_LABEL}: {minutes(result.person_wait_seconds)} in {result.person_waits} wait(s)",
-        f"gaps between turns: {minutes(result.turn_gap_seconds)}, of which agents were working: "
+        f"gaps between turns (up to {activetime.AWAY_SECONDS / 60:g} min): "
+        f"{minutes(result.turn_gap_seconds)}, of which agents were working: "
         f"{minutes(result.agents_working_seconds)}",
+        f"{AWAY_LABEL}: {minutes(result.away_seconds)} in {result.away_gaps} gap(s)",
         f"waiting for the person on permission prompts (source {PERSON_SOURCE}*): "
         f"{result.person_permission_waits} in {minutes(result.person_permission_seconds)}",
         f"permission checks by decision source: {blocked or 'none'}",
         f"traces: {result.traces} ({result.open_traces} still open, written on a later run) in "
         f"{result.sessions} session(s)",
         f"spans {verb}: {result.spans}, already there: {result.spans_there}",
+        f"ticket scores {verb}: {result.scores}, already there: {result.scores_there}",
     ]
+    if result.rootless_traces:
+        text.append(
+            f"traces without a root (no harness.ticket span or score): {result.rootless_traces}"
+        )
     if result.open_waits:
         text.append(f"waits still open, written on a later run: {result.open_waits}")
     if result.before_first_turn:
