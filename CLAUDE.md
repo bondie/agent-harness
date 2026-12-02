@@ -40,7 +40,8 @@ estimator and measures the team.
   keeps the `HARNESS_HOME` default the same everywhere. `langfuse.py` (`harness-eval
   langfuse-sync`) reads a ticket's Claude Code traces from Langfuse, reuses the work markers and
   transcript readers of `activetime.py`, and is the only module that writes to a service (new
-  spans over OTLP); its tests serve Langfuse from an `httpx.MockTransport`.
+  spans over OTLP and `ticket` scores through `/api/public/scores`); its tests serve Langfuse
+  from an `httpx.MockTransport`.
 - `results/`: published aggregate reports. `runs/` holds per-ticket results and is ignored.
 
 ## Rules

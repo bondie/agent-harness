@@ -167,7 +167,8 @@ def write_lines(path: Path, lines: list[dict[str, Any]]) -> Path:
 
 
 class FakeLangfuse:
-    """Serves the v2 observations by session, page by page, and stores the spans posted to it."""
+    """Serves the v2 observations by session, page by page, and stores the spans posted to it;
+    stores posted scores by id (Langfuse upserts them) and serves them by name and value."""
 
     def __init__(self, stored: list[dict[str, Any]], page: int = 1000) -> None:
         self.stored = stored
@@ -176,9 +177,19 @@ class FakeLangfuse:
         self.answer: dict[str, Any] = {"name": "otel-ingestion-job"}
         self.posts: list[dict[str, Any]] = []
         self.requests: list[httpx.Request] = []
+        self.scores: dict[str, dict[str, Any]] = {}
+        self.score_posts: list[list[dict[str, Any]]] = []
+        self.score_answer: tuple[int, dict[str, Any]] = (202, {"message": "Accepted"})
 
     def handler(self, request: httpx.Request) -> httpx.Response:
         self.requests.append(request)
+        if request.url.path == langfuse.SCORES_PATH:
+            body = json.loads(request.content)
+            self.score_posts.append(body)
+            self.scores |= {score["id"]: score for score in body if self.ingest}
+            return httpx.Response(self.score_answer[0], json=self.score_answer[1])
+        if request.url.path == langfuse.SCORES_READ_PATH:
+            return self.read_scores(request.url.params)
         if request.method == "POST":
             body = json.loads(request.content)
             self.posts.append(body)
@@ -196,6 +207,20 @@ class FakeLangfuse:
         if offset + limit < len(matching):
             meta["cursor"] = str(offset + limit)
         return httpx.Response(200, json={"data": matching[offset : offset + limit], "meta": meta})
+
+    def read_scores(self, params: httpx.QueryParams) -> httpx.Response:
+        assert params["dataType"] == "CATEGORICAL"
+        assert int(params["limit"]) <= 100
+        matching = [
+            {"id": score["id"], "name": score["name"], "value": score["value"]}
+            for score in self.scores.values()
+            if score["name"] == params["name"] and score["value"] in params["value"].split(",")
+        ]
+        offset = int(params.get("cursor", "0"))
+        meta: dict[str, Any] = {"limit": 1}
+        if offset + 1 < len(matching):
+            meta["cursor"] = str(offset + 1)
+        return httpx.Response(200, json={"data": matching[offset : offset + 1], "meta": meta})
 
     @staticmethod
     def stored_span(span: dict[str, Any]) -> dict[str, Any]:
@@ -380,7 +405,8 @@ def test_an_attachment_before_a_prompt_does_not_hide_the_wait_and_a_queued_promp
 def test_the_ticket_spans_tag_each_closed_trace_of_the_window(work):
     fake = FakeLangfuse(observations())
     result = langfuse.sync("SHOP-412", fake.client(), now=LATER)
-    assert (result.traces, result.open_traces, result.sessions) == (3, 1, 1)
+    assert (result.traces, result.open_traces, result.sessions) == (3, 0, 1)
+    assert result.rootless_traces == 1
     tickets = [span for span in fake.spans() if span["name"] == langfuse.TICKET_SPAN]
     assert [(span["traceId"], span["parentSpanId"]) for span in tickets] == [
         ("t1", "r1"),
@@ -408,13 +434,14 @@ def test_a_second_run_writes_nothing_and_measures_the_same(work):
     assert (first.spans, first.spans_there) == (5, 0)
     assert (second.spans, second.spans_there) == (0, 5)
     assert len(fake.posts) == 1
-    assert second.as_json() | {"spans": 5, "spans_there": 0} == first.as_json()
+    assert (first.scores, second.scores, second.scores_there) == (2, 0, 2)
+    moved = {"spans": 5, "spans_there": 0, "scores": 2, "scores_there": 0}
+    assert second.as_json() | moved == first.as_json()
 
 
 def test_a_wait_written_up_to_the_next_marker_does_not_stretch_the_wall_time(work, tmp_path):
-    write_lines(
-        tmp_path / "projects" / "s-1.jsonl", [*lead_transcript(), prompt(5000.5, "Now SHOP-500.")]
-    )
+    late = [reply(3300, {"type": "text", "text": "Anything else?"}), prompt(5000.5, "SHOP-500.")]
+    write_lines(tmp_path / "projects" / "s-1.jsonl", [*lead_transcript(), *late])
     fake = FakeLangfuse([o for o in observations() if o["id"] != "late2"])
     first = langfuse.sync("SHOP-412", fake.client(), now=LATER)
     second = langfuse.sync("SHOP-412", fake.client(), now=LATER)
@@ -467,9 +494,9 @@ def test_the_read_follows_the_cursor(work):
     fake = FakeLangfuse(observations(), page=3)
     result = langfuse.sync("SHOP-412", fake.client(), dry_run=True, now=LATER)
     assert result.agents[IMPLEMENTER].model_calls == 3
-    cursors = [r.url.params.get("cursor") for r in fake.requests]
-    assert cursors[:3] == [None, "3", "6"]
-    assert all(r.url.params["fields"] == langfuse.FIELDS for r in fake.requests)
+    reads = [r for r in fake.requests if r.url.path == langfuse.OBSERVATIONS_PATH]
+    assert [r.url.params.get("cursor") for r in reads][:3] == [None, "3", "6"]
+    assert all(r.url.params["fields"] == langfuse.FIELDS for r in reads)
 
 
 def test_only_permission_prompts_the_person_decided_are_waits_for_the_person(work):
@@ -582,13 +609,17 @@ def test_the_command_prints_a_table_per_agent_and_the_totals(configured, capsys)
     assert [line.split()[0] for line in lines[1:4]] == ["lead", IMPLEMENTER, "summaries"]
     assert lines[2].split()[1:] == ["3", "2.1", "min", "30", "0", "0", "$2.50", "2", "1.0", "min"]
     assert "waiting for the person (between turns): 38.1 min in 3 wait(s)" in lines
-    assert "gaps between turns: 39.2 min, of which agents were working: 1.0 min" in lines
+    gaps = "gaps between turns (up to 30 min): 39.2 min, of which agents were working: 1.0 min"
+    assert gaps in lines
     assert "waiting for the person on permission prompts (source user*): 1 in 0.1 min" in lines
     assert (
         "permission checks by decision source: config 1 in 0.0 min, user_temporary 1 in 0.1 min"
         in lines
     )
-    assert "traces: 3 (1 still open, written on a later run) in 1 session(s)" in lines
+    assert "traces: 3 (0 still open, written on a later run) in 1 session(s)" in lines
+    assert "traces without a root (no harness.ticket span or score): 1" in lines
+    assert "away (gaps over 30 min): 0.0 min in 0 gap(s)" in lines
+    assert "ticket scores to write (dry run): 2, already there: 0" in lines
     assert "spans to write (dry run): 5, already there: 0" in lines
     assert configured.posts == []
 
@@ -693,7 +724,7 @@ def test_a_trace_touched_within_the_idle_time_is_held_back_with_its_waits(work):
     late = observation("late1", "t1", "Bash", recent - 30, recent, "exec1", agent_id="a-impl")
     fake = FakeLangfuse([*observations(), late])
     result = langfuse.sync("SHOP-412", fake.client(), now=LATER)
-    assert (result.open_traces, result.open_waits) == (2, 3)
+    assert (result.open_traces, result.open_waits) == (1, 3)
     assert ticket_traces(fake, "SHOP-412") == {"t2"}
     assert [span for span in fake.spans() if span["name"] == langfuse.WAIT_SPAN] == []
 
@@ -708,11 +739,11 @@ def test_a_trace_with_an_agent_still_running_is_held_back_until_it_reports_or_go
     write_lines(path, transcript)
     fake = FakeLangfuse(observations())
     busy = T0 + 5200 + 600
-    assert langfuse.sync("SHOP-412", fake.client(), dry_run=True, now=busy).open_traces == 2
-    silent = T0 + 5200 + activetime.TOOL_CAP_SECONDS + 1
-    assert langfuse.sync("SHOP-412", fake.client(), dry_run=True, now=silent).open_traces == 1
-    write_lines(path, lead_transcript())
     assert langfuse.sync("SHOP-412", fake.client(), dry_run=True, now=busy).open_traces == 1
+    silent = T0 + 5200 + activetime.TOOL_CAP_SECONDS + 1
+    assert langfuse.sync("SHOP-412", fake.client(), dry_run=True, now=silent).open_traces == 0
+    write_lines(path, lead_transcript())
+    assert langfuse.sync("SHOP-412", fake.client(), dry_run=True, now=busy).open_traces == 0
 
 
 def test_only_a_notification_naming_the_tool_use_ends_a_launch():
@@ -741,7 +772,8 @@ def test_a_rerun_before_langfuse_ingested_the_spans_sends_none_again(work):
     second = langfuse.sync("SHOP-412", fake.client(), now=LATER)
     assert (first.spans, second.spans, len(fake.posts)) == (5, 0, 1)
     log = harness_home() / langfuse.SENT_LOG
-    logged = [json.loads(line)["span"] for line in log.read_text().splitlines()]
+    lines = [json.loads(line) for line in log.read_text().splitlines()]
+    logged = [line["span"] for line in lines if "span" in line]
     assert sorted(logged) == sorted(span["spanId"] for span in fake.spans())
 
 
@@ -801,7 +833,7 @@ def test_subtract_matches_counting_each_second(busy, gap):
     assert all(left[1] < right[0] for left, right in pairwise(pieces))
 
 
-def background_turns(notified: bool, retro: bool) -> list[dict[str, Any]]:
+def background_turns(notified: bool, retro: bool, end: float = 2000) -> list[dict[str, Any]]:
     agent = {"subagent_type": IMPLEMENTER}
     lines = [
         prompt(0, "Work on SHOP-412"),
@@ -815,8 +847,8 @@ def background_turns(notified: bool, retro: bool) -> list[dict[str, Any]]:
         notice = "<task-notification><tool-use-id>use-a</tool-use-id></task-notification>"
         lines += [prompt(1500, notice), reply(1510, {"type": "text", "text": "Done."})]
     if retro:
-        return [*lines, prompt(2000, "/agent-harness:retro SHOP-412")]
-    return [*lines, prompt(2000, "Go on."), reply(2010, {"type": "text", "text": "ok"})]
+        return [*lines, prompt(end, "/agent-harness:retro SHOP-412")]
+    return [*lines, prompt(end, "Go on."), reply(end + 10, {"type": "text", "text": "ok"})]
 
 
 def background_spans() -> list[dict[str, Any]]:
@@ -847,8 +879,8 @@ def written_waits(fake: FakeLangfuse) -> list[tuple[float, float]]:
 
 def test_a_wait_is_written_only_once_no_late_agent_span_can_split_it(work, tmp_path):
     transcript = tmp_path / "projects" / "s-1.jsonl"
-    one_window(work, transcript, background_turns(notified=False, retro=False))
-    fake = FakeLangfuse([*background_spans(), root("r3", "t3", 2000, 2015)])
+    one_window(work, transcript, background_turns(notified=False, retro=False, end=1800))
+    fake = FakeLangfuse([*background_spans(), root("r3", "t3", 1800, 1815)])
     assert langfuse.sync("SHOP-412", fake.client(), now=T0 + 2400).open_waits == 2
     fake.stored += [
         observation("bash", "t1", "Bash", 300, 900, "ex", agent_id="a-1"),
@@ -857,9 +889,10 @@ def test_a_wait_is_written_only_once_no_late_agent_span_can_split_it(work, tmp_p
     assert langfuse.sync("SHOP-412", fake.client(), now=T0 + 2460).open_waits == 3
     assert written_waits(fake) == []
     notice = "<task-notification><tool-use-id>use-a</tool-use-id></task-notification>"
-    write_lines(transcript, [*background_turns(notified=False, retro=False), prompt(2100, notice)])
+    turns = background_turns(notified=False, retro=False, end=1800)
+    write_lines(transcript, [*turns, prompt(2100, notice)])
     final = langfuse.sync("SHOP-412", fake.client(), now=T0 + 3000)
-    assert written_waits(fake) == [(60, 100), (110, 300), (950, 2000)]
+    assert written_waits(fake) == [(60, 100), (110, 300), (950, 1800)]
     assert final.open_waits == 0
     assert final.person_wait_seconds == pytest.approx(sum(b - a for a, b in written_waits(fake)))
     assert langfuse.sync("SHOP-412", fake.client(), now=T0 + 3060).spans == 0
@@ -880,11 +913,14 @@ def test_the_retros_own_live_turn_does_not_hold_back_the_waits(work, tmp_path):
     assert written_waits(fake) == [(60, 100), (1510, 2000)]
 
 
-def test_an_earlier_turn_without_a_readable_root_holds_back_the_later_waits(work):
+def test_an_earlier_turn_without_a_root_holds_back_the_later_waits_only_while_recent(work):
     fake = FakeLangfuse([o for o in observations() if o["id"] != "r2"])
-    result = langfuse.sync("SHOP-412", fake.client(), now=LATER)
-    assert (result.person_waits, result.open_waits) == (3, 2)
+    recent = langfuse.sync("SHOP-412", fake.client(), now=T0 + 5300)
+    assert (recent.person_waits, recent.open_waits) == (3, 2)
     assert written_waits(fake) == [(620, 1800)]
+    quiet = langfuse.sync("SHOP-412", fake.client(), now=LATER)
+    assert (quiet.open_waits, quiet.rootless_traces) == (0, 2)
+    assert written_waits(fake) == [(620, 1800), (1830, 1900), (1961, 3000)]
 
 
 def test_a_piece_under_thirty_seconds_is_noise_and_a_thirty_second_piece_is_a_wait(work, tmp_path):
@@ -899,3 +935,132 @@ def test_a_piece_under_thirty_seconds_is_noise_and_a_thirty_second_piece_is_a_wa
     result = langfuse.sync("SHOP-412", fake.client(), now=T0 + 3000)
     assert (result.person_waits, result.person_wait_seconds) == (2, 30 + 490)
     assert written_waits(fake) == [(70, 100), (1510, 2000)]
+
+
+def test_a_quiet_standalone_trace_without_a_root_settles_and_stops_holding_waits(work, tmp_path):
+    one_window(work, tmp_path / "projects" / "s-1.jsonl", background_turns(True, retro=False))
+    solo = model_call(
+        "g-solo",
+        "t-solo",
+        1700,
+        1710,
+        None,
+        "agent.custom",
+        agent_id="a-1",
+        **{"llm_request.context": "standalone"},
+    )
+    stored = [
+        *background_spans(),
+        root("rn", "tn", 1500, 1512),
+        root("r3", "t3", 2000, 2015),
+        solo,
+    ]
+    fake = FakeLangfuse(stored)
+    recent = langfuse.sync("SHOP-412", fake.client(), now=T0 + 1900)
+    assert (recent.open_waits, written_waits(fake)) == (2, [(60, 100)])
+    quiet = langfuse.sync("SHOP-412", fake.client(), now=T0 + 2015 + activetime.IDLE_SECONDS)
+    assert (quiet.open_traces, quiet.rootless_traces, quiet.open_waits) == (0, 1, 0)
+    assert written_waits(fake) == [(60, 100), (1510, 1700), (1710, 2000)]
+    assert ticket_traces(fake, "SHOP-412") == {"t1", "t2", "tn", "t3"}
+    assert quiet.agents[IMPLEMENTER].model_calls == 2
+
+
+def test_a_gap_over_the_away_limit_is_away_even_when_agents_worked_in_it(work, tmp_path):
+    away = activetime.AWAY_SECONDS
+    turns = background_turns(True, retro=False)
+    turns[-2:] = [
+        prompt(1510 + away, "Back."),
+        reply(1520 + away, {"type": "text", "text": "ok"}),
+        prompt(1520 + away + away + 1, "Back again."),
+    ]
+    one_window(work, tmp_path / "projects" / "s-1.jsonl", turns)
+    stored = [
+        *background_spans(),
+        model_call("g-mid", "t1", 1600, 1600 + 900, "ex", "agent.custom", agent_id="a-1"),
+        root("rn", "tn", 1500, 1512),
+        root("r3", "t3", 1510 + away, 1525 + away),
+        model_call("g-late", "t3", 1620 + away, 2220 + away, "r3", "agent.custom", agent_id="a-1"),
+        root("r4", "t4", 1520 + 2 * away + 1, 1530 + 2 * away + 1),
+    ]
+    fake = FakeLangfuse(stored)
+    result = langfuse.sync("SHOP-412", fake.client(), now=T0 + 3 * away + 5000)
+    assert (result.away_gaps, result.away_seconds) == (1, away + 1)
+    assert result.person_waits == 3
+    assert result.person_wait_seconds == pytest.approx(40 + (1600 - 1510) + (1510 + away - 2500))
+    assert written_waits(fake) == [(60, 100), (1510, 1600), (2500, 1510 + away)]
+    assert "away (gaps over 30 min): 30.0 min in 1 gap(s)" in langfuse.table(result).splitlines()
+
+
+def test_each_trace_with_a_ticket_span_gets_one_ticket_score(work):
+    fake = FakeLangfuse(observations())
+    first = langfuse.sync("SHOP-412", fake.client(), now=LATER)
+    assert (first.scores, first.scores_there) == (2, 0)
+    assert sorted(fake.scores.values(), key=lambda score: score["traceId"]) == [
+        {
+            "id": langfuse.span_id("SHOP-412", "ticket", trace),
+            "traceId": trace,
+            "name": "ticket",
+            "value": "SHOP-412",
+            "dataType": "CATEGORICAL",
+        }
+        for trace in ("t1", "t2")
+    ]
+    (harness_home() / langfuse.SENT_LOG).unlink()
+    again = langfuse.sync("SHOP-412", fake.client(), now=LATER)
+    assert (again.scores, again.scores_there, len(fake.score_posts)) == (0, 2, 1)
+
+
+def test_a_score_sent_before_langfuse_ingested_it_is_not_sent_again(work):
+    fake = FakeLangfuse(observations())
+    fake.ingest = False
+    assert langfuse.sync("SHOP-412", fake.client(), now=LATER).scores == 2
+    assert langfuse.sync("SHOP-412", fake.client(), now=LATER).scores == 0
+    assert len(fake.score_posts) == 1
+
+
+def test_a_held_back_trace_gets_its_score_only_with_its_span(work):
+    recent = LATER - T0 - 60
+    late = observation("late1", "t1", "Bash", recent - 30, recent, "exec1", agent_id="a-1")
+    fake = FakeLangfuse([*observations(), late])
+    assert langfuse.sync("SHOP-412", fake.client(), dry_run=True, now=LATER).scores == 1
+    assert fake.score_posts == []
+
+
+def test_rejected_scores_end_in_one_error_line_and_are_not_logged(configured, capsys):
+    message = '[\n  {\n    "message": "Invalid input"\n  }\n]'
+    configured.score_answer = (
+        207,
+        {"accepted": 0, "rejected": 2, "errors": [{"message": message}]},
+    )
+    assert cli.main(["langfuse-sync", "SHOP-412"]) == 1
+    assert capsys.readouterr().err == (
+        'error: Langfuse at http://langfuse.test: rejected 2 of 2 scores: [ { "message": '
+        '"Invalid input" } ]\n'
+    )
+    logged = [
+        json.loads(line) for line in (harness_home() / langfuse.SENT_LOG).read_text().splitlines()
+    ]
+    assert [line for line in logged if "score" in line] == []
+
+
+def test_a_failing_score_read_costs_only_the_scores(configured, monkeypatch, capsys):
+    fake: FakeLangfuse = configured
+
+    def no_score_read(request: httpx.Request) -> httpx.Response:
+        if request.url.path == langfuse.SCORES_READ_PATH:
+            return httpx.Response(404, json={"message": "Not found"})
+        return fake.handler(request)
+
+    transport = httpx.MockTransport(no_score_read)
+    client = httpx.Client(base_url="http://langfuse.test", transport=transport)
+    monkeypatch.setattr(langfuse, "connect", lambda settings: client)
+    assert cli.main(["langfuse-sync", "SHOP-412"]) == 1
+    error = capsys.readouterr().err
+    assert error.startswith("error: Langfuse at http://langfuse.test: Client error '404")
+    assert len(configured.spans()) == 5
+    log = harness_home() / langfuse.SENT_LOG
+    logged = [json.loads(line) for line in log.read_text().splitlines()]
+    assert sorted(line["span"] for line in logged) == sorted(
+        s["spanId"] for s in configured.spans()
+    )
+    assert configured.score_posts == []

@@ -1032,7 +1032,10 @@ uv run harness-eval langfuse-sync SHOP-412             # also write the spans
   which the lead's own Skill call writes the marker counts for the new key; a trace whose root
   is not readable yet counts by its start. A trace counts for one ticket only, even when a
   background agent works in it past the next marker. The sessions stay the Claude Code
-  sessions; the ticket is the tag `ticket:<KEY>`.
+  sessions; the ticket is the tag `ticket:<KEY>` on the `harness.ticket` span and a categorical
+  score `ticket` = `<KEY>` on the trace. Langfuse v4 lists trace tags in the UI only from the
+  root span, which cannot be changed, so filter the UI by the score (Categorical Scores); the
+  API also finds the tag (`filter` on `tags` in `/api/public/v2/observations`).
 - **Per agent:** model calls nested under an `Agent` call count for its subagent type, and so
   does the work after a `SendMessage` that continued it (the target comes from the lead
   transcript, else from the agent id on the spans). What cannot be resolved is
@@ -1041,29 +1044,35 @@ uv run harness-eval langfuse-sync SHOP-412             # also write the spans
   cost at API list price (what Langfuse computes, not what a subscription bills), tool calls
   and tool time (summed; `Agent` and `SendMessage` count as calls, their time is the subagent's).
 - **Totals:** wall time from the first span to the last, and the waiting for the person
-  (between turns): each gap in the lead transcript from a reply to your next prompt, without a
-  cap, minus the time in which a subagent's model or tool call ran (the playbook launches agents
-  in the background, so the lead's turn often ends while they work); the overlap is shown on its
-  own line. A piece left under 30 seconds between agent spans is noise, not a wait: it is
-  neither counted nor written. Agent hand-backs and other system messages are not prompts, a prompt queued while
+  (between turns): each gap in the lead transcript from a reply to your next prompt, minus the
+  time in which a subagent's model or tool call ran (the playbook launches agents in the
+  background, so the lead's turn often ends while they work); the overlap is shown on its own
+  line. As in `active-time`, a gap over 30 minutes means you were away: it is shown on its own
+  line, not as waiting, and gets no span. The 30 minutes apply to the raw gap, before agent work
+  is subtracted, since a long gap is away time whether or not an agent worked in it. A piece
+  left under 30 seconds between agent spans is noise, not a wait: it is neither counted nor
+  written. Agent hand-backs and other system messages are not prompts, a prompt queued while
   the lead worked is no wait, and an answer to a question is not counted. A gap before the
   session's first exported turn has no spans to subtract, so it stays out of the wait and gets
-  its own line. Permission checks
-  (`claude_code.tool.blocked_on_user`) are listed by decision source; only those you decided
-  (a source starting with `user`, such as `user_temporary`) count as waiting for you, shown next
-  to the wait between turns, not added to it.
+  its own line. Permission checks (`claude_code.tool.blocked_on_user`) are listed by decision
+  source; only those you decided (a source starting with `user`, such as `user_temporary`)
+  count as waiting for you, shown next to the wait between turns, not added to it.
 - **Written back:** per trace one `harness.ticket` span under its root, with the tag and the
-  per-agent summary of that trace, and one `harness.human_wait` span per wait, in the latest
-  trace of that session that began before it. Existing observations are not modified (the API
-  cannot), so a summary is frozen when it is written, and a trace that may still grow is held
-  back as still open for a later run: its root is not exported yet, its newest span ended less
-  than 5 minutes ago, or it launched or resumed an agent that has sent no task notification
-  since (unless that agent has been silent for an hour). A wait is written only once no late
-  agent span can split it: its own turn is readable, and every trace of its session that began
-  before the wait's prompt has a root and is not held back (the turn that prompt starts, such
-  as the retro's own, does not count). Still, run it when the ticket is finished.
-- **Idempotent:** span ids are deterministic, and Langfuse stores a span sent twice as two
-  observations, so a span is skipped when its id is read back from Langfuse or listed in
+  per-agent summary of that trace, and the `ticket` score with it; one `harness.human_wait` span
+  per wait, in the latest trace of that session that began before it. Existing observations
+  are not modified (the API cannot), so a summary is frozen when it is written, and a trace that
+  may still grow is held back as still open for a later run: its newest span ended less than 5
+  minutes ago, or it launched or resumed an agent that has sent no task notification since
+  (unless that agent has been silent for an hour). A trace without a root that has been quiet
+  for 5 minutes is done (a subagent's standalone model call never gets a root): its calls count
+  in the table, but with no root to hold a span it gets neither span nor score, and the table
+  counts it on its own line. A wait is written only once no late agent span can split it: its
+  own turn is readable, and no trace of its session that began before the wait's prompt is
+  held back (the turn that prompt starts, such as the retro's own, does not count). Still, run
+  it when the ticket is finished.
+- **Idempotent:** span and score ids are deterministic, and Langfuse stores a span sent twice as
+  two observations (a score sent twice is updated), so a span or score is skipped when its id is
+  read back from Langfuse (scores through `/api/public/v3/scores`) or listed in
   `$HARNESS_HOME/langfuse-sent.jsonl`, where each run records what Langfuse accepted. A re-run
   on the same machine writes nothing even before Langfuse has ingested the first write; from
   another machine it relies on the read-back, which lags about a second behind a write. When
@@ -1075,7 +1084,8 @@ uv run harness-eval langfuse-sync SHOP-412             # also write the spans
   `OTEL_*` to the Bash tool. Outside Claude Code the host and the `Authorization=Basic …` entry
   of the export settings also work (`OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` ending in
   `/api/public/otel/v1/traces`, `OTEL_EXPORTER_OTLP_HEADERS`). Without either it stops with one
-  error line; an answer it cannot read or spans Langfuse rejects end in one error line too.
+  error line; an answer it cannot read or spans or scores Langfuse rejects end in one error line
+  too.
 
 ## Design decisions
 
