@@ -109,6 +109,12 @@ other agent runs, only when the two are the same. When they differ (a new headin
 section nobody proposed), show the difference to the person and apply nothing before they
 approve it. Otherwise the agent makes the approved moves with Edit or Write.
 
+When the person's instructions name a repository that versions the agents' memory, copy the
+files changed in this retro for the agents it holds into it, check that the copy differs from
+the repository only by the approved lines and moves of this retro, and commit it on a branch
+with a merge request, through the person's own commit and push workflow. Never carry over other
+local memory changes, and never push to its main branch.
+
 ## 5. Report
 
 Show the estimate against the actual time, the biggest lesson per agent and the lines
