@@ -29,6 +29,14 @@ def test_the_read_step_opens_the_topic_files(agent):
     assert "Only its index is in this prompt: open the topic files it links" in text
 
 
+@pytest.mark.parametrize("agent", ["implementer", "reviewer-qa", "jira-analyst"])
+def test_the_memory_section_gives_the_naming_convention(agent):
+    text = prose((AGENTS / f"{agent}.md").read_text())
+
+    assert "Name a new topic file `<area>-<topic>.md`, or `<area>.md` for a hub" in text
+    assert "no segment of digits only (no ticket numbers or counters)" in text
+
+
 def test_the_estimator_reads_its_calibration_and_corrections_first():
     text = prose((AGENTS / "estimator.md").read_text())
 

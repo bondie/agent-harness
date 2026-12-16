@@ -94,7 +94,9 @@ Write each note as one bullet that ends with its source and date: `- <note> (sou
 them and a file over its size cap. Write memory only with Edit or Write, never through Bash
 (`cat >>`, `sed -i`, a script): Bash writes skip the format and size checks. Never record a
 path in a temporary directory (a scratchpad, `/tmp`): it is gone by the next run, so record
-how to rebuild what was there.
+how to rebuild what was there. Name a new topic file `<area>-<topic>.md`, or `<area>.md` for a
+hub: lowercase ASCII letters and digits in segments joined by single hyphens, with no segment
+of digits only (no ticket numbers or counters); a hook denies a new file named otherwise.
 
 One fact per line. Fix or delete a note that turns out wrong. Never store ticket text,
 credentials or customer data. Write nowhere else: a hook denies writes outside your memory

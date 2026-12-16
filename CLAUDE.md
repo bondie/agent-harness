@@ -34,7 +34,7 @@ estimator and measures the team.
 - `src/agent_harness/`: the backtest (`harness-eval`), which reads a ticket-precedent index,
   and the team measures (`export-case`, `eval`, `metrics`, `review-finding`, `escaped`), which
   read the ticket artifacts. The hooks cannot import it, so what both need is duplicated and
-  tested to stay in step: `memory.py` (`harness-eval memory`) parses memory lessons and loads `memory.json` like
+  tested to stay in step: `memory.py` (`harness-eval memory`) parses memory lessons, checks file names and loads `memory.json` like
   `hooks/guard_memory_writes.py` (`tests/test_memory.py`), `artifacts.py` parses report blocks
   like `hooks/save_artifacts.py` (`tests/test_team_cli.py`), and `tests/test_harness_home.py`
   keeps the `HARNESS_HOME` default the same everywhere. `langfuse.py` (`harness-eval

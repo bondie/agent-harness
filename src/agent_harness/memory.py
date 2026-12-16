@@ -20,7 +20,7 @@ import posixpath
 import re
 import unicodedata
 from collections import Counter
-from collections.abc import Iterable
+from collections.abc import Collection, Iterable
 from dataclasses import dataclass, field
 from datetime import date, datetime
 from pathlib import Path
@@ -41,6 +41,8 @@ FENCE = re.compile(r"(`{3,}|~{3,})")
 ABSOLUTE_PATH = re.compile(r"(?<![\w.~/:>}*-])~?/[^\s`'\"()\[\]{}<>,;:|*$]+")
 PLACEHOLDER = set("<>{}*$")
 EXCERPT = 80
+NAME = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*\.md")
+SEGMENT = re.compile(r"[a-z0-9]+")
 
 
 def agent_memory_root() -> Path:
@@ -59,6 +61,7 @@ class Settings:
     max_index_kb: float = 4
     require_source: bool = True
     warn_ratio: float = 0.8
+    name_areas: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -109,6 +112,8 @@ class FileReport:
     lessons: int
     issues: list[tuple[Lesson, list[str]]] = field(default_factory=list)
     warn_ratio: float = Settings.warn_ratio
+    name_problem: str | None = None
+    suggested_name: str = ""
 
     @property
     def over_cap(self) -> bool:
@@ -136,6 +141,18 @@ def _ratio(value: Any, default: float) -> float:
     return float(value)
 
 
+def _areas(value: Any) -> tuple[str, ...]:
+    """A list of first segments, each lowercase ASCII letters and digits but not digits only;
+    anything else means no areas. Mirrors `hooks/guard_memory_writes.py`."""
+    if not isinstance(value, list):
+        return ()
+    if not all(isinstance(area, str) and SEGMENT.fullmatch(area) for area in value):
+        return ()
+    if any(area.isdigit() for area in value):
+        return ()
+    return tuple(value)
+
+
 def load_settings(home: Path | None = None) -> Settings:
     """`memory.json` in the harness home; unusable values fall back to the defaults."""
     try:
@@ -151,7 +168,42 @@ def load_settings(home: Path | None = None) -> Settings:
         _size_kb(raw.get("max_index_kb"), defaults.max_index_kb),
         require_source if isinstance(require_source, bool) else defaults.require_source,
         _ratio(raw.get("warn_ratio"), defaults.warn_ratio),
+        _areas(raw.get("name_areas")),
     )
+
+
+def name_problem(name: str, allowed: tuple[str, ...]) -> str | None:
+    """Why a file name breaks the naming convention, or None; mirrors the memory guard."""
+    if name == INDEX:
+        return None
+    if NAME.fullmatch(name) is None:
+        return "it is not lowercase ASCII letters and digits in single-hyphen segments, then .md"
+    segments = name.removesuffix(".md").split("-")
+    digits = [segment for segment in segments if segment.isdigit()]
+    if digits:
+        return f"its segment `{digits[0]}` is digits only"
+    if allowed and segments[0] not in allowed:
+        return f"its first segment `{segments[0]}` is not one of the areas"
+    return None
+
+
+def normalized(stem: str) -> str:
+    """The stem in lowercase, other characters turned into hyphens, digit-only segments dropped."""
+    segments = re.split(r"[^a-z0-9]+", stem.lower())
+    return "-".join(segment for segment in segments if segment and not segment.isdigit())
+
+
+def suggested_name(name: str, allowed: tuple[str, ...], taken: Collection[str] = ()) -> str:
+    """A name derived from a rejected one, `<area>` and `<topic>` where it cannot derive them;
+    never one of the `taken` names, compared without case."""
+    stem = normalized(re.sub(r"\.md\Z", "", name, flags=re.IGNORECASE))
+    if not stem:
+        return "<area>-<topic>.md"
+    if allowed and stem.split("-")[0] not in allowed:
+        return f"<area>-{stem}.md"
+    if f"{stem}.md" in {other.lower() for other in taken}:
+        return f"{stem}-<topic>.md"
+    return f"{stem}.md"
 
 
 def _date(value: str | None) -> date | None:
@@ -282,6 +334,8 @@ def lint_file(path: Path, settings: Settings, today: date) -> FileReport:
         settings.max_index_kb if index else settings.max_file_kb,
         len(found),
         warn_ratio=settings.warn_ratio,
+        name_problem=name_problem(path.name, settings.name_areas),
+        suggested_name=suggested_name(path.name, settings.name_areas, _siblings(path)),
     )
     for lesson in found:
         issues = []
@@ -295,6 +349,11 @@ def lint_file(path: Path, settings: Settings, today: date) -> FileReport:
         if issues:
             report.issues.append((lesson, issues))
     return report
+
+
+def _siblings(path: Path) -> list[str]:
+    """The other names in the file's directory."""
+    return [entry.name for entry in path.parent.iterdir() if entry.name != path.name]
 
 
 def lint(root: Path, settings: Settings, today: date) -> dict[str, list[FileReport]]:
@@ -335,6 +394,7 @@ def _summary(reports: list[FileReport], require_source: bool) -> str:
         _plural(_count(reports, "dead path"), "dead path"),
         _plural(sum(report.over_cap for report in reports), "file") + " over the cap",
         _plural(sum(report.near_cap for report in reports), "file") + " near the cap",
+        _plural(sum(report.name_problem is not None for report in reports), "misnamed file"),
     ]
     return ", ".join(parts)
 
@@ -358,10 +418,13 @@ def render_lint(results: dict[str, list[FileReport]], root: Path, settings: Sett
     for agent, reports in results.items():
         lines.append(f"{agent}: {_summary(reports, settings.require_source)}")
         for report in reports:
-            if not report.issues and not report.over_cap and not report.near_cap:
+            if not (report.issues or report.over_cap or report.near_cap or report.name_problem):
                 continue
             name = report.path.relative_to(root / agent)
             lines.append(f"  {name}: {report.size / 1024:.1f} KB{_cap_note(report)}")
+            if report.name_problem is not None:
+                problem, suggested = report.name_problem, report.suggested_name
+                lines.append(f"    name (a warning): {problem}; suggested: {suggested}")
             lines += [
                 f"    line {lesson.first}: {', '.join(issues)}: {_excerpt(lesson)}"
                 for lesson, issues in report.issues
@@ -425,6 +488,7 @@ MEMORY_TYPE = re.compile(
     r"^metadata:[ \t]*\r?\n(?:[ \t]+\S.*\r?\n)*?[ \t]+type:[ \t]*([^\s\"']+)", re.M
 )
 Numbered = list[tuple[int, str]]
+SUFFIXES = "bcdefghijklmnopqrstuvwxyz"
 
 
 class CompactionError(ValueError):
@@ -568,7 +632,7 @@ def movable_sections(lines: list[str], index: bool) -> list[Section]:
 
 def _slug(title: str) -> str:
     plain = unicodedata.normalize("NFKD", title).encode("ascii", "ignore").decode()
-    return re.sub(r"[^a-z0-9]+", "-", plain.lower()).strip("-")[:40].strip("-") or "section"
+    return normalized(normalized(plain)[:40]) or "section"
 
 
 def _links(index_text: str) -> set[str]:
@@ -649,9 +713,18 @@ class _Planner:
     def relative(self, path: Path) -> str:
         return path.relative_to(self.directory).as_posix()
 
-    def takes(self, path: Path, title: str, part: Numbered) -> bool:
+    def remedy(self, source: Path) -> str:
+        if source == self.index:
+            return "retitle the section to start with one of them"
+        return f"rename {self.relative(source)} to start with one of them"
+
+    def takes(self, source: Path, path: Path, title: str, part: Numbered) -> bool:
         """An existing topic file takes a section of its own title: its first heading is the
-        title, its pointer in MEMORY.md names it, and the section fits under the mark."""
+        title, its pointer in MEMORY.md names it, the section fits under the mark, and no other
+        source created it in this plan; from a topic file, only when its pointer says it was
+        moved from that file."""
+        if any(m.new and m.target == path and m.source != source for m in self.plan.moves):
+            return False
         heads = _headings([line for _, line in self.lines(path)])
         if not heads or heads[0][2] != title:
             return False
@@ -662,20 +735,25 @@ class _Planner:
         ]
         if not any(title in line for line in pointers):
             return False
+        moved = f"moved from {self.relative(source)}"
+        provenance = any(_bare(line).rstrip().endswith(moved) for line in pointers)
+        if source != self.index and not provenance:
+            return False
         return _bytes(_text([*_terminated(self.lines(path)), *part])) < self.mark(path)
 
     def target(self, source: Path, title: str, part: Numbered) -> tuple[Path, bool]:
         """A new `<slug>.md` (`<stem>-<slug>.md` from a topic file), or one of the same title."""
         base = _slug(title)
-        if source != self.index:
-            base = f"{source.stem}-{base}"
-        for name in [f"{base}.md", *(f"{base}-{number}.md" for number in range(2, 100))]:
+        stem = normalized(source.stem)
+        if source != self.index and stem:
+            base = f"{stem}-{base}"
+        for name in [f"{base}.md", *(f"{base}-{letter}.md" for letter in SUFFIXES)]:
             path = source.parent / name
             if path == source:
                 continue
             if path not in self.files and not path.exists():
                 return path, True
-            if self.takes(path, title, part):
+            if self.takes(source, path, title, part):
                 return path, False
         raise CompactionError(f"No free topic file name for {title!r} next to {source}")
 
@@ -744,6 +822,14 @@ class _Planner:
         numbered = self.lines(source)
         part = numbered[section.start : section.end]
         target, new = self.target(source, section.title, part)
+        areas = self.settings.name_areas
+        if new and name_problem(target.name, areas) is not None:
+            self.note(
+                source,
+                f"left: {section.title!r} would get the name {target.name}, outside the areas "
+                f"({', '.join(areas)}): {self.remedy(source)}, or move it by hand",
+            )
+            return False
         rest = numbered[: section.start] + numbered[section.end :]
         index = self.lines(self.index)
         if source == self.index:

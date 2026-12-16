@@ -737,6 +737,113 @@ def test_a_relative_path_into_memory_is_checked(tmp_path):
     assert "it does not end with" in denial(verdict)
 
 
+def test_a_new_file_named_against_the_convention_is_denied_with_a_suggestion(tmp_path):
+    reason = denial(write(memory_file(tmp_path, "Shop_Notes-412.md"), f"{VALID}\n"))
+
+    assert reason == (
+        "Shop_Notes-412.md breaks the naming convention: it is not lowercase ASCII letters and "
+        "digits in single-hyphen segments, then .md. The rule: a new memory file is named "
+        "`<area>-<topic>.md`, or `<area>.md` for a hub: lowercase ASCII letters and digits in "
+        "segments joined by single hyphens, and no segment of digits only (no ticket numbers or "
+        "counters); MEMORY.md is exempt. Suggested: `shop-notes.md`. Existing files keep their "
+        "names, so writes to them are not checked for it."
+    )
+
+
+@pytest.mark.parametrize(
+    ("name", "problem", "suggested"),
+    [
+        ("shop-412.md", "its segment `412` is digits only", "shop.md"),
+        ("shop_notes.md", "it is not lowercase ASCII", "shop-notes.md"),
+        ("notes.txt", "it is not lowercase ASCII", "notes-txt.md"),
+        ("sub/Notes.md", "it is not lowercase ASCII", "notes.md"),
+        ("2026.md", "its segment `2026` is digits only", "<area>-<topic>.md"),
+    ],
+)
+@pytest.mark.parametrize("agent", ["implementer", "jira-analyst", "estimator", "reviewer-qa"])
+def test_every_agent_names_a_new_file_in_the_convention(tmp_path, agent, name, problem, suggested):
+    path = memory_file(tmp_path, name, agent=agent)
+
+    verdict = memory_guard("Write", str(path), f"agent-harness:{agent}", content=f"{VALID}\n")
+
+    reason = denial(verdict)
+    assert reason.startswith(f"{path.name} breaks the naming convention: {problem}")
+    assert f"Suggested: `{suggested}`." in reason
+    assert "Allowed areas" not in reason
+
+
+@pytest.mark.parametrize("name", ["MEMORY.md", "platform.md", "platform-search.md", "x2-y.md"])
+def test_a_new_file_named_in_the_convention_passes(tmp_path, name):
+    assert write(memory_file(tmp_path, name), f"{VALID}\n") is None
+
+
+def test_an_existing_file_keeps_its_name(tmp_path):
+    path = memory_file(tmp_path, "Shop_Notes-412.md", f"{VALID}\n")
+    added = "- Another note (source: SHOP-412, 2026-01-15)"
+
+    assert write(path, f"{VALID}\n{added}\n") is None
+    assert change(path, VALID, f"{VALID}\n{added}") is None
+
+
+def test_an_edit_that_creates_a_file_is_checked_for_the_name(tmp_path):
+    path = memory_file(tmp_path, "Shop_Notes-412.md")
+    agent = "agent-harness:implementer"
+    edits = [{"old_string": "", "new_string": f"{VALID}\n"}]
+
+    assert "breaks the naming convention" in denial(change(path, "", f"{VALID}\n"))
+    assert "breaks the naming convention" in denial(
+        memory_guard("MultiEdit", str(path), agent, edits=edits)
+    )
+    assert memory_guard("NotebookEdit", str(path), agent) is None
+
+
+def test_an_edit_of_a_missing_file_is_left_to_the_tool(tmp_path):
+    path = memory_file(tmp_path, "real-3739.md")
+    agent = "agent-harness:implementer"
+    edits = [
+        {"old_string": "- Note", "new_string": f"{VALID}"},
+        {"old_string": "", "new_string": f"{VALID}\n"},
+    ]
+
+    assert change(path, "- Note", f"{VALID}") is None
+    assert memory_guard("MultiEdit", str(path), agent, edits=edits) is None
+
+
+def test_a_dangling_symlink_keeps_its_name(tmp_path):
+    path = memory_file(tmp_path, "Old_Notes-412.md")
+    path.symlink_to(tmp_path / "gone.md")
+
+    assert write(path, f"{VALID}\n") is None
+
+
+def test_the_suggestion_is_never_an_existing_file(tmp_path):
+    memory_file(tmp_path, "calibration-archive.md", f"{VALID}\n")
+
+    reason = denial(write(memory_file(tmp_path, "calibration-archive-5.md"), f"{VALID}\n"))
+
+    assert "Suggested: `calibration-archive-<topic>.md`." in reason
+
+
+def test_the_areas_come_from_memory_json(tmp_path):
+    home = config(tmp_path, json.dumps({"name_areas": ["platform", "shop"]}))
+
+    assert write(memory_file(tmp_path, "shop-notes.md"), f"{VALID}\n", home=home) is None
+    assert write(memory_file(tmp_path, "platform.md"), f"{VALID}\n", home=home) is None
+    reason = denial(write(memory_file(tmp_path, "search-notes.md"), f"{VALID}\n", home=home))
+    assert "its first segment `search` is not one of the areas." in reason
+    assert "Allowed areas (`name_areas` in memory.json): platform, shop." in reason
+    assert "Suggested: `<area>-search-notes.md`." in reason
+    assert write(memory_file(tmp_path, "search-notes.md"), f"{VALID}\n") is None
+
+
+def test_the_name_is_checked_before_the_lessons(tmp_path):
+    reason = denial(write(memory_file(tmp_path, "shop_notes.md"), f"{LEGACY}\n"))
+
+    assert "breaks the naming convention" in reason
+    assert NO_TRAILER not in reason
+    assert NO_TRAILER in denial(write(memory_file(tmp_path, "shop-notes.md"), f"{LEGACY}\n"))
+
+
 def transcript(tmp_path: Path) -> Path:
     def entry(kind: str, stamp: str, **fields: Any) -> str:
         return json.dumps({"type": kind, "timestamp": stamp, **fields})
