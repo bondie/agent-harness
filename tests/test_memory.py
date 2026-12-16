@@ -8,6 +8,7 @@ from datetime import date, timedelta
 from pathlib import Path
 from types import ModuleType
 
+import numpy as np
 import pytest
 
 from agent_harness import cli, memory
@@ -167,9 +168,9 @@ def test_lint_lists_each_agent_and_file(tmp_path):
     assert list(results) == ["agent-harness-estimator", "agent-harness-implementer", "empty-agent"]
     assert lines[:7] == [
         "agent-harness-estimator: 1 file, 1 lesson, 0 undated, 0 without a source, 0 expired, "
-        "0 dead paths, 0 files over the cap, 0 files near the cap",
+        "0 dead paths, 0 files over the cap, 0 files near the cap, 0 misnamed files",
         "agent-harness-implementer: 2 files, 8 lessons, 2 undated, 3 without a source, "
-        "1 expired, 1 dead path, 1 file over the cap, 0 files near the cap",
+        "1 expired, 1 dead path, 1 file over the cap, 0 files near the cap, 0 misnamed files",
         "  MEMORY.md: 0.5 KB, over the 0.25 KB cap",
         "    line 8: undated, no source: - An old note without a date",
         "    line 10: expired 2026-02-01: - A lesson that wraps",
@@ -184,9 +185,9 @@ def test_lint_lists_each_agent_and_file(tmp_path):
     assert len(lines[8]) == len(dead) - len("- Rebuild it from scratch; it was in ") + 80
     assert lines[9:] == [
         "empty-agent: 0 files, 0 lessons, 0 undated, 0 without a source, 0 expired, 0 dead paths, "
-        "0 files over the cap, 0 files near the cap",
+        "0 files over the cap, 0 files near the cap, 0 misnamed files",
         "Total, 3 agents: 3 files, 9 lessons, 2 undated, 3 without a source, 1 expired, "
-        "1 dead path, 1 file over the cap, 0 files near the cap",
+        "1 dead path, 1 file over the cap, 0 files near the cap, 0 misnamed files",
     ]
     assert memory.has_findings(results)
 
@@ -227,14 +228,14 @@ def test_lint_marks_the_files_near_the_cap(tmp_path):
 
     assert lines == [
         "agent: 3 files, 0 lessons, 0 undated, 0 without a source, 0 expired, 0 dead paths, "
-        "1 file over the cap, 1 file near the cap",
+        "1 file over the cap, 1 file near the cap, 0 misnamed files",
         "  MEMORY.md: 3.4 KB, near the 4 KB cap (85 %)",
         "  big.md: 8.8 KB, over the 8 KB cap",
         "other: 1 file, 0 lessons, 0 undated, 0 without a source, 0 expired, 0 dead paths, "
-        "0 files over the cap, 1 file near the cap",
+        "0 files over the cap, 1 file near the cap, 0 misnamed files",
         "  MEMORY.md: 3.2 KB, near the 4 KB cap (80 %)",
         "Total, 2 agents: 4 files, 0 lessons, 0 undated, 0 without a source, 0 expired, "
-        "0 dead paths, 1 file over the cap, 2 files near the cap",
+        "0 dead paths, 1 file over the cap, 2 files near the cap, 0 misnamed files",
     ]
 
 
@@ -286,21 +287,37 @@ def test_cli_lint(tmp_path, monkeypatch, capsys):
 
 
 SETTINGS = [
-    ('{"max_file_kb": 16, "max_index_kb": 2.5, "require_source": false}', (16, 2.5, False, 0.8)),
-    ('{"max_file_kb": NaN, "max_index_kb": Infinity, "require_source": "no"}', (8, 4, True, 0.8)),
-    ('{"max_file_kb": -1, "max_index_kb": 0, "require_source": null}', (8, 4, True, 0.8)),
-    ('{"max_file_kb": "16", "max_index_kb": true}', (8, 4, True, 0.8)),
-    ('{"warn_ratio": 0.5}', (8, 4, True, 0.5)),
-    ('{"warn_ratio": 1}', (8, 4, True, 1)),
-    ('{"warn_ratio": 0}', (8, 4, True, 0.8)),
-    ('{"warn_ratio": -0.5}', (8, 4, True, 0.8)),
-    ('{"warn_ratio": 1.5}', (8, 4, True, 0.8)),
-    ('{"warn_ratio": NaN}', (8, 4, True, 0.8)),
-    ('{"warn_ratio": "0.5"}', (8, 4, True, 0.8)),
-    ('{"warn_ratio": true}', (8, 4, True, 0.8)),
-    ('{"warn_ratio": null}', (8, 4, True, 0.8)),
-    ("[16]", (8, 4, True, 0.8)),
-    ("not json", (8, 4, True, 0.8)),
+    (
+        '{"max_file_kb": 16, "max_index_kb": 2.5, "require_source": false}',
+        (16, 2.5, False, 0.8, ()),
+    ),
+    (
+        '{"max_file_kb": NaN, "max_index_kb": Infinity, "require_source": "no"}',
+        (8, 4, True, 0.8, ()),
+    ),
+    ('{"max_file_kb": -1, "max_index_kb": 0, "require_source": null}', (8, 4, True, 0.8, ())),
+    ('{"max_file_kb": "16", "max_index_kb": true}', (8, 4, True, 0.8, ())),
+    ('{"warn_ratio": 0.5}', (8, 4, True, 0.5, ())),
+    ('{"warn_ratio": 1}', (8, 4, True, 1, ())),
+    ('{"warn_ratio": 0}', (8, 4, True, 0.8, ())),
+    ('{"warn_ratio": -0.5}', (8, 4, True, 0.8, ())),
+    ('{"warn_ratio": 1.5}', (8, 4, True, 0.8, ())),
+    ('{"warn_ratio": NaN}', (8, 4, True, 0.8, ())),
+    ('{"warn_ratio": "0.5"}', (8, 4, True, 0.8, ())),
+    ('{"warn_ratio": true}', (8, 4, True, 0.8, ())),
+    ('{"warn_ratio": null}', (8, 4, True, 0.8, ())),
+    ("[16]", (8, 4, True, 0.8, ())),
+    ("not json", (8, 4, True, 0.8, ())),
+    ('{"name_areas": ["platform", "shop", "x2"]}', (8, 4, True, 0.8, ("platform", "shop", "x2"))),
+    ('{"name_areas": []}', (8, 4, True, 0.8, ())),
+    ('{"name_areas": "platform"}', (8, 4, True, 0.8, ())),
+    ('{"name_areas": null}', (8, 4, True, 0.8, ())),
+    ('{"name_areas": ["platform", 1]}', (8, 4, True, 0.8, ())),
+    ('{"name_areas": ["platform", "Shop"]}', (8, 4, True, 0.8, ())),
+    ('{"name_areas": ["platform", "shop-a"]}', (8, 4, True, 0.8, ())),
+    ('{"name_areas": ["platform", "42"]}', (8, 4, True, 0.8, ())),
+    ('{"name_areas": ["platform", ""]}', (8, 4, True, 0.8, ())),
+    ('{"name_areas": ["shop\\n"]}', (8, 4, True, 0.8, ())),
 ]
 
 
@@ -325,6 +342,128 @@ def test_settings_default_without_a_file(tmp_path, monkeypatch):
     assert memory.load_settings() == Settings()
     monkeypatch.delenv("HARNESS_HOME")
     assert memory.harness_home() == Path.home() / ".claude" / "agent-harness"
+
+
+FORMAT_PROBLEM = "it is not lowercase ASCII letters and digits in single-hyphen segments, then .md"
+OUTSIDE = "its first segment `{}` is not one of the areas"
+NAMES = [
+    ("platform-search.md", (), None, "platform-search.md"),
+    ("platform.md", ("platform",), None, "platform.md"),
+    ("shop-a2.md", ("shop",), None, "shop-a2.md"),
+    ("MEMORY.md", ("platform",), None, "<area>-memory.md"),
+    ("Platform-Search.md", (), FORMAT_PROBLEM, "platform-search.md"),
+    ("platform_search.md", (), FORMAT_PROBLEM, "platform-search.md"),
+    ("platform search.md", (), FORMAT_PROBLEM, "platform-search.md"),
+    ("platform--search.md", (), FORMAT_PROBLEM, "platform-search.md"),
+    ("-platform-.md", (), FORMAT_PROBLEM, "platform.md"),
+    ("platform.MD", (), FORMAT_PROBLEM, "platform.md"),
+    ("platform.txt", (), FORMAT_PROBLEM, "platform-txt.md"),
+    ("platform.md\n", (), FORMAT_PROBLEM, "platform-md.md"),
+    ("über-notes.md", (), FORMAT_PROBLEM, "ber-notes.md"),
+    (".md", (), FORMAT_PROBLEM, "<area>-<topic>.md"),
+    ("shop-412.md", (), "its segment `412` is digits only", "shop.md"),
+    ("412-shop-7.md", (), "its segment `412` is digits only", "shop.md"),
+    ("412.md", ("shop",), "its segment `412` is digits only", "<area>-<topic>.md"),
+    ("shop-notes.md", ("platform",), OUTSIDE.format("shop"), "<area>-shop-notes.md"),
+    ("platformx.md", ("platform",), OUTSIDE.format("platformx"), "<area>-platformx.md"),
+    ("Shop_Notes-12.md", ("shop",), FORMAT_PROBLEM, "shop-notes.md"),
+    ("Shop_Notes-12.md", ("platform", "search"), FORMAT_PROBLEM, "<area>-shop-notes.md"),
+]
+
+
+def filled(suggested: str, areas: tuple[str, ...]) -> str:
+    return suggested.replace("<area>", (*areas, "platform")[0]).replace("<topic>", "notes")
+
+
+@pytest.mark.parametrize(("name", "areas", "problem", "suggested"), NAMES)
+def test_the_hook_and_the_cli_check_names_alike(name, areas, problem, suggested):
+    hook = load_hook()
+
+    assert hook.NAME.pattern == memory.NAME.pattern
+    assert hook.name_problem(name, areas) == memory.name_problem(name, areas) == problem
+    assert hook.suggested_name(name, areas) == memory.suggested_name(name, areas) == suggested
+    assert memory.name_problem(filled(suggested, areas), areas) is None
+
+
+def brute_force_name_ok(name: str, areas: tuple[str, ...]) -> bool:
+    if name == "MEMORY.md":
+        return True
+    if not name.endswith(".md"):
+        return False
+    segments = name[: -len(".md")].split("-")
+    for segment in segments:
+        if not segment or any(
+            char not in "abcdefghijklmnopqrstuvwxyz0123456789" for char in segment
+        ):
+            return False
+        if all(char in "0123456789" for char in segment):
+            return False
+    return not areas or segments[0] in areas
+
+
+@pytest.mark.parametrize("areas", [(), ("ab", "b1")])
+def test_names_match_a_brute_force_check_and_suggestions_pass(areas):
+    rng = np.random.default_rng(7)
+    alphabet = [*"ab1Z_- .é", ".md", "-", "MEMORY"]
+    hook = load_hook()
+    for _ in range(3000):
+        name = "".join(rng.choice(alphabet, size=int(rng.integers(0, 7)))) + ".md"
+        problem = memory.name_problem(name, areas)
+
+        assert (problem is None) == brute_force_name_ok(name, areas), name
+        assert hook.name_problem(name, areas) == problem, name
+        suggested = memory.suggested_name(name, areas)
+        assert hook.suggested_name(name, areas) == suggested, name
+        assert memory.name_problem(filled(suggested, areas), areas) is None, name
+        taken = [suggested.upper(), "other.md"]
+        again = memory.suggested_name(name, areas, taken)
+        assert hook.suggested_name(name, areas, taken) == again, name
+        assert again.lower() not in {other.lower() for other in taken} or "<" in again, name
+        assert memory.name_problem(filled(again, areas), areas) is None, name
+
+
+def test_lint_warns_about_misnamed_files_without_failing(tmp_path, monkeypatch, capsys):
+    directory = tmp_path / "memory" / "agent"
+    directory.mkdir(parents=True)
+    names = ["MEMORY.md", "platform-search.md", "Shop_Notes.md", "shop-412.md", "shop-notes.md"]
+    for name in names:
+        (directory / name).write_text("- Fine (source: SHOP-1, 2026-01-15)\n")
+    home = tmp_path / "harness"
+    home.mkdir()
+    (home / "memory.json").write_text(json.dumps({"name_areas": ["platform"]}))
+    monkeypatch.setenv("HARNESS_HOME", str(home))
+
+    assert cli.main(["memory", "lint", "--dir", str(tmp_path / "memory")]) == 0
+
+    summary = (
+        "5 files, 5 lessons, 0 undated, 0 without a source, 0 expired, 0 dead paths, "
+        "0 files over the cap, 0 files near the cap, 3 misnamed files"
+    )
+    assert capsys.readouterr().out.splitlines() == [
+        f"agent: {summary}",
+        "  Shop_Notes.md: 0.0 KB",
+        f"    name (a warning): {FORMAT_PROBLEM}; suggested: <area>-shop-notes.md",
+        "  shop-412.md: 0.0 KB",
+        "    name (a warning): its segment `412` is digits only; suggested: <area>-shop.md",
+        "  shop-notes.md: 0.0 KB",
+        f"    name (a warning): {OUTSIDE.format('shop')}; suggested: <area>-shop-notes.md",
+        f"Total, 1 agent: {summary}",
+    ]
+
+
+def test_lint_never_suggests_another_existing_file(tmp_path):
+    for name in ("Platform.md", "calibration-archive.md", "calibration-archive-5.md"):
+        sized(tmp_path / "agent" / name, 10)
+
+    output = memory.render_lint(memory.lint(tmp_path, Settings(), TODAY), tmp_path, Settings())
+
+    assert output.splitlines()[1:5] == [
+        "  Platform.md: 0.0 KB",
+        f"    name (a warning): {FORMAT_PROBLEM}; suggested: platform.md",
+        "  calibration-archive-5.md: 0.0 KB",
+        "    name (a warning): its segment `5` is digits only; suggested: "
+        "calibration-archive-<topic>.md",
+    ]
 
 
 EXPIRING = (

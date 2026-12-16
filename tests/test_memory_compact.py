@@ -195,7 +195,7 @@ def test_a_name_taken_by_another_file_gets_a_suffix(tmp_path, pointer, content):
 
     plan = memory.plan_compaction(tmp_path, SMALL)
 
-    assert [(move.target.name, move.new) for move in plan.moves] == [("traps-2.md", True)]
+    assert [(move.target.name, move.new) for move in plan.moves] == [("traps-b.md", True)]
 
 
 def test_two_titles_with_one_slug_get_their_own_files_and_pointers(tmp_path):
@@ -216,11 +216,119 @@ def test_two_titles_with_one_slug_get_their_own_files_and_pointers(tmp_path):
     slug = "commands-for-the-local-development-stack"
     assert [(move.title, move.target.name) for move in plan.moves] == [
         (f"{prefix} start", f"{slug}.md"),
-        (f"{prefix} stop", f"{slug}-2.md"),
+        (f"{prefix} stop", f"{slug}-b.md"),
     ]
     text = (directory / "MEMORY.md").read_text()
     assert f"- [{prefix} start]({slug}.md) — moved from MEMORY.md\n" in text
-    assert f"- [{prefix} stop]({slug}-2.md) — moved from MEMORY.md\n" in text
+    assert f"- [{prefix} stop]({slug}-b.md) — moved from MEMORY.md\n" in text
+
+
+@pytest.mark.parametrize(
+    ("stem", "title", "areas", "expected"),
+    [
+        ("commands", "Build", (), "commands-build.md"),
+        ("commands", "Release 2026 notes", (), "commands-release-notes.md"),
+        ("commands", "Über 12 Ärger", (), "commands-uber-arger.md"),
+        ("commands", "2026", (), "commands-section.md"),
+        ("commands", "A" * 38 + " 12ab", (), "commands-" + "a" * 38 + ".md"),
+        ("Shop_Notes-12", "Build", (), "shop-notes-build.md"),
+        ("Shop_Notes-12", "Build", ("shop",), "shop-notes-build.md"),
+        ("shop-notes-12", "Build", ("shop",), "shop-notes-build.md"),
+        ("platform-notes", "Build", ("platform", "shop"), "platform-notes-build.md"),
+        ("2026", "Build", (), "build.md"),
+    ],
+)
+def test_a_new_name_follows_the_naming_convention(tmp_path, stem, title, areas, expected):
+    directory = agent(tmp_path, index="# Memory\n" + LINK)
+    (directory / f"{stem}.md").write_text(
+        f"# Notes\n## {title}\n" + lessons_of("Build", 20) + "## Deploy\n" + lessons_of("Deploy", 8)
+    )
+    settings = Settings(max_index_kb=1, max_file_kb=2, name_areas=areas)
+
+    plan = memory.plan_compaction(tmp_path, settings)
+
+    assert [move.target.name for move in plan.moves] == [expected]
+    assert memory.name_problem(expected, areas) is None
+
+
+def test_a_section_out_of_memory_md_moves_only_into_an_area(tmp_path):
+    index = index_text().replace("## Traps\n", "## Platform traps\n")
+    agent(tmp_path, index=index)
+    settings = Settings(max_index_kb=1, max_file_kb=2, name_areas=("platform", "shop"))
+
+    plan = memory.plan_compaction(tmp_path, settings)
+
+    assert [move.target.name for move in plan.moves] == ["platform-traps.md"]
+
+
+OUTSIDE = "outside the areas (platform, search)"
+
+
+@pytest.mark.parametrize(
+    ("stem", "note"),
+    [
+        (
+            "MEMORY",
+            f"left: 'Traps' would get the name traps.md, {OUTSIDE}: retitle the section to start "
+            "with one of them, or move it by hand",
+        ),
+        (
+            "Shop_Notes-12",
+            f"left: 'Build' would get the name shop-notes-build.md, {OUTSIDE}: rename "
+            "Shop_Notes-12.md to start with one of them, or move it by hand",
+        ),
+    ],
+)
+def test_a_name_outside_the_areas_leaves_the_section_with_a_note(tmp_path, stem, note):
+    index = "# Memory\n" + LINK
+    if stem == "MEMORY":
+        index = index_text()
+    directory = agent(tmp_path, index=index)
+    if stem != "MEMORY":
+        (directory / f"{stem}.md").write_text(COMMANDS)
+    settings = Settings(max_index_kb=1, max_file_kb=2, name_areas=("platform", "search"))
+
+    plan = memory.plan_compaction(tmp_path, settings)
+
+    assert plan.moves == []
+    assert f"  {note}\n" in memory.render_plan(plan)
+
+
+@pytest.mark.parametrize(
+    ("first", "second", "targets"),
+    [
+        (
+            "measured-times-2026-11-06.md",
+            "measured-times-2026-11-08.md",
+            ("measured-times-build.md", "measured-times-build-b.md"),
+        ),
+        (
+            "calibration-archive.md",
+            "calibration-archive-2.md",
+            ("calibration-archive-build-b.md", "calibration-archive-build.md"),
+        ),
+    ],
+)
+def test_sibling_sources_never_share_a_new_file(tmp_path, first, second, targets):
+    directory = agent(tmp_path, index="# Memory\n" + LINK)
+    rest = "".join(
+        f"## {title}\n" + lessons_of(title, 11) for title in ("Run", "Test", "Ship", "Deploy")
+    )
+    for name, topic in ((first, "First"), (second, "Second")):
+        (directory / name).write_text("# Notes\n## Build\n" + lessons_of(topic, 12) + rest)
+
+    plan = memory.plan_compaction(tmp_path, Settings(max_index_kb=1, max_file_kb=4))
+    memory.apply_plan(plan)
+
+    assert {move.source.name: (move.target.name, move.new) for move in plan.moves} == {
+        first: (targets[0], True),
+        second: (targets[1], True),
+    }
+    for name, topic, other in ((first, "First", "Second"), (second, "Second", "First")):
+        text = (directory / targets[(name, topic) != (first, "First")]).read_text()
+        assert f"moved from {name}" in text
+        assert f"- {topic} lesson" in text
+        assert f"- {other} lesson" not in text
 
 
 def test_a_section_that_cannot_move_lets_the_next_one_go(tmp_path):
@@ -633,3 +741,33 @@ def test_cli_compact(tmp_path, monkeypatch, capsys):
     assert (root / "agent" / "traps.md").is_file()
     assert run("--apply")[1] == "No memory file is at its warning mark.\n"
     assert cli.main(["memory", "compact", "--dir", str(tmp_path / "missing")]) == 1
+
+
+def build_and_rest(topic: str) -> str:
+    rest = "".join(
+        f"## {title}\n" + lessons_of(title, 11) for title in ("Run", "Test", "Ship", "Deploy")
+    )
+    return "# Notes\n## Build\n" + lessons_of(topic, 12) + rest
+
+
+def test_a_file_from_an_earlier_apply_takes_only_its_own_sources_sections(tmp_path):
+    directory = agent(tmp_path, index="# Memory\n" + LINK)
+    first, second = "measured-times-2026-11-06.md", "measured-times-2026-11-08.md"
+    (directory / first).write_text(build_and_rest("First"))
+    settings = Settings(max_index_kb=1, max_file_kb=4)
+    memory.apply_plan(memory.plan_compaction(tmp_path, settings))
+    assert "- [Build](measured-times-build.md) — moved from measured-times-2026-11-06.md\n" in (
+        (directory / "MEMORY.md").read_text()
+    )
+    (directory / second).write_text(build_and_rest("Second"))
+    with (directory / first).open("a") as handle:
+        handle.write("## Build\n" + lessons_of("Later", 12))
+
+    plan = memory.plan_compaction(tmp_path, settings)
+    memory.apply_plan(plan)
+
+    assert [(move.source.name, move.target.name, move.new) for move in plan.moves] == [
+        (first, "measured-times-build.md", False),
+        (second, "measured-times-build-b.md", True),
+    ]
+    assert "- Second lesson" not in (directory / "measured-times-build.md").read_text()

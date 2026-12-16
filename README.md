@@ -53,7 +53,7 @@ its own marketplace.
 | `hooks/log_agent_runs.py` | After every finished subagent run, appends its duration, requests, tool calls, tokens, model, plugin version, ticket key and the characters of its own memory it got in its prompt, opened with Read and touched through Bash to `~/.claude/agent-harness/runs.jsonl`. |
 | `hooks/save_artifacts.py` | After every finished run of the four agents, keeps its report and its structured block per ticket in `~/.claude/agent-harness/tickets/<KEY>/` (under `$HARNESS_HOME` when set). |
 | `hooks/quality_gate.py` | When **the implementer** finishes or hands its report back, runs the repository's configured checks on the files it changed and sends it back to fix a failure. |
-| `hooks/guard_memory_writes.py` | Lets the analyst, the estimator and the reviewer write only to their own memory directory, and holds all four agents' Write and Edit calls in their memory to the lesson format and a size cap ([Memory hygiene](#memory-hygiene)). A write through Bash does not pass it. |
+| `hooks/guard_memory_writes.py` | Lets the analyst, the estimator and the reviewer write only to their own memory directory, and holds all four agents' Write and Edit calls in their memory to the lesson format, a size cap and, for a new file, the naming convention ([Memory hygiene](#memory-hygiene)). A write through Bash does not pass it. |
 | `hooks/memory_cap.py` | Records the sizes of the four agents' memory files when a run starts or resumes; when the agent stops or hands its report back, sends it back once if the run grew one of them over its size cap, whatever tool wrote it. After a Write or Edit that grows one of them to `warn_ratio` (80 %) of its cap, tells the agent once per file and run to move whole lessons verbatim into a topic file, or in a retro run to propose the moves ([Memory hygiene](#memory-hygiene)). |
 | `hooks/guard_shell.py` | Denies subagents shell commands that destroy work, print secrets, touch a production database or write to the git history, the remote or the forge (commits, pushes, merge requests: the team lead's), and shell or file-tool edits of Claude Code settings, its own settings, git hooks and installed plugins; in every session, also the main one, writes to the permission bridge's folder ([rules](#shell-guard)). |
 | `hooks/guard_runaway.py` | Stops a subagent that repeats the same call or keeps failing, and once tells one that has run long to report ([rules](#runaway-guard)). |
@@ -566,17 +566,30 @@ the four agents makes in its own memory directory:
   an Edit checks the lessons its `new_string` adds.
 - A file may not grow past its cap: 8 KB for a topic file, 4 KB for `MEMORY.md`. A write that
   shrinks an oversized file always passes, so compacting it is never blocked.
+- A Write that creates a file, or an Edit or MultiEdit whose first `old_string` is empty on a
+  missing path (that is how Edit creates one), must name it `<area>-<topic>.md`, or
+  `<area>.md` for a hub: lowercase ASCII letters and digits in segments joined by single
+  hyphens (`[a-z0-9]+(-[a-z0-9]+)*.md`), and no segment of digits only, so no ticket numbers or
+  counters. With `name_areas` set, the first segment must be one of them. `MEMORY.md` is
+  exempt, and existing files keep their names: a write to a path that exists, a dangling
+  symlink included, is not checked for it, and an Edit of a missing file with a non-empty
+  `old_string` is left to the tool's own error.
 
-The deny reason names each failing line and shows the format. The main session and other
-agents are not checked. The caps, the source requirement and the warning mark live in
-`~/.claude/agent-harness/memory.json` (`$HARNESS_HOME/memory.json` when that is set); a cap
-that is not a positive number, a `require_source` that is not a boolean and a `warn_ratio`
-that is not a number above 0 and at most 1 fall back to the default.
+The deny reason names each failing line and shows the format; for a name it states the rule,
+the allowed areas when they are set and a name derived from the rejected one (lowercase, other
+characters turned into hyphens, digit-only segments dropped, `<area>` where it cannot tell the
+area, and `<stem>-<topic>.md` when that name already exists next to it). The main session and other agents are not checked. The caps, the source requirement,
+the warning mark and the areas live in `~/.claude/agent-harness/memory.json`
+(`$HARNESS_HOME/memory.json` when that is set); a cap that is not a positive number, a
+`require_source` that is not a boolean, a `warn_ratio` that is not a number above 0 and at most
+1, and a `name_areas` that is not a list of segments (lowercase ASCII letters and digits, not
+digits only, so no hyphen) fall back to the default. An empty or unset `name_areas` allows any
+first segment.
 With `"require_source": false` a date alone, `(YYYY-MM-DD)`, is enough.
 An internal error denies the write of a subagent and logs to stderr.
 
 ```json
-{ "max_file_kb": 8, "max_index_kb": 4, "require_source": true, "warn_ratio": 0.8 }
+{ "max_file_kb": 8, "max_index_kb": 4, "require_source": true, "warn_ratio": 0.8, "name_areas": [] }
 ```
 
 **The early warning.** The guard stops only a write past the cap, and then the agent compacts
@@ -639,6 +652,8 @@ uv run harness-eval memory compact [--agent NAME | --file PATH] [--apply]
 `lint` lists, per agent and file, the undated lessons, the ones without a source, the expired
 ones, dead paths, the files over the cap and the files near it (at `warn_ratio` of the cap or
 past it, with the share), and exits with 1 when it finds any of them but a file near the cap.
+It also warns about files whose names break the naming convention, with a suggested name; a
+warning does not change the exit code.
 A dead path is an absolute path in a lesson that does not exist although its top directory does; URL paths
 and a container's `/app/…` are skipped that way, a container path under `/usr` or `/tmp` is
 not. Of `host:container` (a volume mapping, `file:42`) only the host side is checked, and a path
@@ -653,9 +668,20 @@ that run to propose while it wrote, and runs the lint again for the report.
 section that may move goes first, with its heading and every line under it up to the next
 heading of the same or a higher level, until the file is under the mark; a section that cannot
 move is reported as `left:` and the next one is tried. A section moves out of `MEMORY.md` into
-`<slug>.md` and out of a topic file into `<stem>-<slug>.md` next to it. An existing file takes
-it only when its first heading is the section's title, its pointer in `MEMORY.md` names that
-title and the section fits there under the mark; any other taken name gets `-2`, `-3`, …. A
+`<slug>.md` and out of a topic file into `<stem>-<slug>.md` next to it. The slug is the title in
+lowercase ASCII, cut at 40 characters, without digit-only segments (`section` when nothing is
+left). A stem that breaks the naming convention is normalized as in the guard's suggestion, so
+siblings such as `notes-2026-01.md` and `notes-2026-02.md` share the stem `notes`. With
+`name_areas` set, a section whose new name would start outside the areas (`<slug>.md` out of
+`MEMORY.md`, or a stem outside them) does not move: it is reported as `left:` with the areas
+and what to do, e.g. `left: 'Traps' would get the name traps.md, outside the areas (platform,
+shop): retitle the section to start with one of them, or move it by hand` (for a topic file:
+rename it to start with one of them). An existing file takes it only when its first heading is
+the section's title, its pointer in `MEMORY.md` names that title, the section fits there under
+the mark and no other source created that file in the same proposal; a section out of a topic
+file goes there only when that pointer ends with `moved from <this topic file>`, so a file an
+earlier `--apply` made from a sibling never takes it. Any other taken name gets `-b`, `-c`, …,
+`-z`, so the name never ends in a counter. A
 new file starts with front matter like the agents' memory (`name` its slug, `description` the
 section title and where it came from, `metadata.type` copied from the source, `reference`
 without one) and gets a pointer after the last index link in `MEMORY.md`:

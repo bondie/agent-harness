@@ -4,9 +4,11 @@
 The analyst, the estimator and the reviewer get Write and Edit from their `memory` front
 matter so that they can keep notes between runs in `agent-memory/<agent>/`; every other file
 stays read-only for them. For all four agents, every new or changed lesson in their own memory
-must end with its source and date, and a memory file must stay under its size cap, set in
-`$HARNESS_HOME/memory.json` (`~/.claude/agent-harness/memory.json`). Lines already in the file
-are not checked, so older notes do not block a write. Standard library only.
+must end with its source and date, a memory file must stay under its size cap, set in
+`$HARNESS_HOME/memory.json` (`~/.claude/agent-harness/memory.json`), and a Write or Edit that
+creates a file must give it a name in the naming convention. Lines already in the file are not
+checked, so older notes do not block a write, and existing files keep their names. Standard
+library only.
 """
 
 from __future__ import annotations
@@ -16,6 +18,7 @@ import math
 import os
 import re
 import sys
+from collections.abc import Collection
 from datetime import date
 from pathlib import Path, PurePath
 from typing import Any, NamedTuple, TextIO
@@ -37,6 +40,13 @@ TRAILER = re.compile(
 )
 FENCE = re.compile(r"(`{3,}|~{3,})")
 SHOWN_FAILURES = 5
+NAME = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*\.md")
+SEGMENT = re.compile(r"[a-z0-9]+")
+NAME_RULE = (
+    "a new memory file is named `<area>-<topic>.md`, or `<area>.md` for a hub: lowercase "
+    "ASCII letters and digits in segments joined by single hyphens, and no segment of digits "
+    "only (no ticket numbers or counters); MEMORY.md is exempt"
+)
 
 
 class Settings(NamedTuple):
@@ -44,6 +54,7 @@ class Settings(NamedTuple):
     max_index_kb: float = 4
     require_source: bool = True
     warn_ratio: float = 0.8
+    name_areas: tuple[str, ...] = ()
 
 
 def memory_dir_name(agent_type: str) -> str:
@@ -148,6 +159,18 @@ def ratio(value: Any, default: float) -> float:
     return float(value)
 
 
+def areas(value: Any) -> tuple[str, ...]:
+    """A list of first segments, each lowercase ASCII letters and digits but not digits only;
+    anything else means no areas."""
+    if not isinstance(value, list):
+        return ()
+    if not all(isinstance(area, str) and SEGMENT.fullmatch(area) for area in value):
+        return ()
+    if any(area.isdigit() for area in value):
+        return ()
+    return tuple(value)
+
+
 def harness_home(environ: dict[str, str]) -> Path:
     custom = environ.get("HARNESS_HOME", "").strip()
     if custom:
@@ -169,7 +192,42 @@ def load_settings(environ: dict[str, str]) -> Settings:
         size_kb(raw.get("max_index_kb"), defaults.max_index_kb),
         require_source if isinstance(require_source, bool) else defaults.require_source,
         ratio(raw.get("warn_ratio"), defaults.warn_ratio),
+        areas(raw.get("name_areas")),
     )
+
+
+def name_problem(name: str, allowed: tuple[str, ...]) -> str | None:
+    """Why a file name breaks the naming convention, or None."""
+    if name == INDEX:
+        return None
+    if NAME.fullmatch(name) is None:
+        return "it is not lowercase ASCII letters and digits in single-hyphen segments, then .md"
+    segments = name.removesuffix(".md").split("-")
+    digits = [segment for segment in segments if segment.isdigit()]
+    if digits:
+        return f"its segment `{digits[0]}` is digits only"
+    if allowed and segments[0] not in allowed:
+        return f"its first segment `{segments[0]}` is not one of the areas"
+    return None
+
+
+def normalized(stem: str) -> str:
+    """The stem in lowercase, other characters turned into hyphens, digit-only segments dropped."""
+    segments = re.split(r"[^a-z0-9]+", stem.lower())
+    return "-".join(segment for segment in segments if segment and not segment.isdigit())
+
+
+def suggested_name(name: str, allowed: tuple[str, ...], taken: Collection[str] = ()) -> str:
+    """A name derived from a rejected one, `<area>` and `<topic>` where it cannot derive them;
+    never one of the `taken` names, compared without case."""
+    stem = normalized(re.sub(r"\.md\Z", "", name, flags=re.IGNORECASE))
+    if not stem:
+        return "<area>-<topic>.md"
+    if allowed and stem.split("-")[0] not in allowed:
+        return f"<area>-{stem}.md"
+    if f"{stem}.md" in {other.lower() for other in taken}:
+        return f"{stem}-<topic>.md"
+    return f"{stem}.md"
 
 
 def read(path: Path) -> str:
@@ -279,6 +337,42 @@ def memory_problem(
     return size_reason(path.name, size, limit_kb, index)
 
 
+def creates(tool: str, tool_input: dict[str, Any], path: Path) -> bool:
+    """A Write to a missing path, or an Edit or MultiEdit whose first old_string is empty there."""
+    if os.path.lexists(path):
+        return False
+    if tool == "Write":
+        return True
+    edits = replacements(tool, tool_input)
+    return bool(edits) and edits[0][0] == ""
+
+
+def siblings(path: Path) -> list[str]:
+    try:
+        return [entry.name for entry in path.parent.iterdir()]
+    except OSError:
+        return []
+
+
+def new_file_problem(
+    tool: str, tool_input: dict[str, Any], path: Path, allowed: tuple[str, ...]
+) -> str | None:
+    """A write that creates a file whose name breaks the convention; existing files keep theirs."""
+    if not creates(tool, tool_input, path):
+        return None
+    problem = name_problem(path.name, allowed)
+    if problem is None:
+        return None
+    listed = ""
+    if allowed:
+        listed = f" Allowed areas (`name_areas` in memory.json): {', '.join(allowed)}."
+    return (
+        f"{path.name} breaks the naming convention: {problem}. The rule: {NAME_RULE}.{listed} "
+        f"Suggested: `{suggested_name(path.name, allowed, siblings(path))}`. Existing files keep "
+        "their names, so writes to them are not checked for it."
+    )
+
+
 def deny(reason: str) -> dict[str, Any]:
     return {
         "hookSpecificOutput": {
@@ -304,7 +398,10 @@ def decision(event: dict[str, Any], environ: dict[str, str] | None = None) -> di
         target = str(PurePath(str(event.get("cwd") or "")) / target)
     if target and in_own_memory(target, agent_type):
         settings = load_settings(dict(os.environ) if environ is None else environ)
-        reason = memory_problem(str(tool), tool_input, Path(os.path.normpath(target)), settings)
+        path = Path(os.path.normpath(target))
+        reason = new_file_problem(
+            str(tool), tool_input, path, settings.name_areas
+        ) or memory_problem(str(tool), tool_input, path, settings)
         return deny(reason) if reason else None
     if agent not in READ_ONLY_AGENTS:
         return None

@@ -101,6 +101,13 @@ lines in its report; in a retro run it proposes the move in its report, with the
 target file, for the person to approve. Rewording, merging or deleting a lesson always goes
 through the person.
 
+A lesson or a move that needs a new topic file names it `<area>-<topic>.md`, or `<area>.md` for
+a hub: lowercase ASCII letters and digits in segments joined by single hyphens, no segment of
+digits only (no ticket numbers or counters), and when `name_areas` is set in `memory.json`, a
+first segment from that list. The memory guard denies another name only to an agent; a file you
+write in the main session is not checked, so check each proposed new name against the rule
+before you write it or send it. Existing files keep their names.
+
 When the person approved every move `compact` proposed for a file, with a `<!-- keep -->`
 marker on each section they rejected, have the agent write the approved lines, headings and
 markers first. Then run `harness-eval memory compact --file <path>` yourself, as in step 1,
