@@ -477,6 +477,7 @@ def test_a_slow_check_times_out(tmp_path):
     [command] = gates(tmp_path)["commands"]
     assert command["exit"] is None
     assert command["output_tail"].endswith("Did not finish within 0.5 s.")
+    assert gates(tmp_path)["passed"] is False
 
 
 @pytest.mark.parametrize("timeout", ["abc", "nan", "inf", -1, 0, True, None, 1e400, 10**400])
@@ -594,6 +595,7 @@ def test_a_repository_outside_the_session_is_not_trusted(tmp_path, check):
         f'shop {repo} ["src/a.py"]'
     ]
     assert result["skipped"] == [{"repo": str(other), "files": ["lib/b.py"]}]
+    assert gates(tmp_path)["passed"] is True
 
 
 def test_an_untrusted_repository_alone_runs_nothing(tmp_path):
