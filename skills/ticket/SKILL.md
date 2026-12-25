@@ -67,8 +67,11 @@ Run the `implementer` subagent with the approved approach, the acceptance criter
 adjustments ("SHOP-412: implement the approved change. …"). The plugin's hook runs the
 project's tests after each edit while it works, and the repository's quality gate
 (`.claude/agent-harness.json`) when it finishes; read `gates.json` before you trust that the
-checks passed. `passed: null` or no file means that nothing was checked, and `skipped` names
-files the gate left out even when `passed` is `true`: have those checks run before the review.
+checks passed. Check that `ran_at` is from this run: a run with no gate to apply leaves the
+previous file in place. `passed: null` or no file means that nothing was checked, and `true`
+covers only what `commands` ran on. `skipped` names the files in repositories not trusted to
+configure checks, but not those in a repository without a gate or those no `match` covers, so
+compare `commands` with the changed files and have the missing checks run before the review.
 The plugin keeps every agent's report and structured block in
 `~/.claude/agent-harness/tickets/<KEY>/` (under `$HARNESS_HOME` when set) for the retro.
 

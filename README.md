@@ -137,7 +137,7 @@ new run with a report repeating the agent's previous one byte for byte is skippe
 | `index.jsonl` | One line per finished run: the agent, its id, when it ended, its report file, the kinds of its structured blocks, the time of the prompt that started the run (`prompt_at`), `handback` when the report came through `SubagentHandback`, and under `error` the reason for each block it could not read. |
 | `<agent>.<NN>.md` | The final report of each run, numbered per agent. |
 | `<kind>.json` | The latest structured block of a kind (`analysis`, `estimate`, `review`, `implementation`); the previous one moves to `<kind>.<NN>.json`. |
-| `gates.json` | The latest quality gate result: the commands, their exit codes, durations and the last 40 lines of their output. `passed` is `null` when no command ran, so nothing was checked; `skipped` lists the changed files of repositories the gate did not check, also next to a `true`. |
+| `gates.json` | The latest quality gate result: the commands, their exit codes, durations and the last 40 lines of their output. `passed` is `null` when no command ran, so nothing was checked. `true` covers only what `commands` ran on: `skipped` lists the changed files of repositories not trusted to configure checks, but not those in a trusted repository without a gate or those no `match` covers. |
 | `outcome.json`, `escaped.json` | The actual time and diff, and the defects that reached production, written by `harness-eval` ([Measuring the team](#measuring-the-team-not-just-the-estimator)). |
 
 Each agent ends its report with one fenced block whose info string is `json harness-<kind>`;
