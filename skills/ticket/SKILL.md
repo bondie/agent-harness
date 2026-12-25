@@ -67,7 +67,9 @@ Run the `implementer` subagent with the approved approach, the acceptance criter
 adjustments ("SHOP-412: implement the approved change. …"). The plugin's hook runs the
 project's tests after each edit while it works, and the repository's quality gate
 (`.claude/agent-harness.json`) when it finishes; read `gates.json` before you trust that the
-checks passed. The plugin keeps every agent's report and structured block in
+checks passed. `passed: null` or no file means that nothing was checked, and `skipped` names
+files the gate left out even when `passed` is `true`: have those checks run before the review.
+The plugin keeps every agent's report and structured block in
 `~/.claude/agent-harness/tickets/<KEY>/` (under `$HARNESS_HOME` when set) for the retro.
 
 ## 5. Review
