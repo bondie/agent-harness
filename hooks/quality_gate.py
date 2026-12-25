@@ -13,10 +13,11 @@ files are those in the implementer's `harness-implementation` block, else the un
 files of the repository it worked in. Each command runs through the POSIX shell in its
 repository's root with `{files}` replaced by the changed files matching `match`, already
 quoted and relative to that root; a command with no matching file is skipped. The result goes
-to `gates.json` in the ticket's artifacts directory. A failure blocks the implementer from
-finishing and hands it the output, at most `max_blocks` times in a row; after that it may
-finish and the gate stays failed until the next run of the agent. A retro run (task starting
-"Retro for") is not checked. Standard library only, and it never fails the session.
+to `gates.json` in the ticket's artifacts directory; `passed` is null when no command ran,
+because nothing was checked. A failure blocks the implementer from finishing and hands it the
+output, at most `max_blocks` times in a row; after that it may finish and the gate stays failed
+until the next run of the agent. A retro run (task starting "Retro for") is not checked.
+Standard library only, and it never fails the session.
 
 In auto mode the implementer delivers its report through SubagentHandback before it stops, so
 a SubagentStop block comes too late. The same script runs as a PreToolUse hook on that tool:
@@ -522,7 +523,8 @@ def gate(event: dict[str, Any], environ: Mapping[str, str], stdout: TextIO) -> N
         json.dump({"systemMessage": " ".join([message, *notes])}, stdout)
         return
     commands = run_gates(gates, changed)
-    passed = all(command["exit"] == 0 for command in commands)
+    failed = any(command["exit"] != 0 for command in commands)
+    passed = not failed if commands else None
     limit = min((found.max_blocks for found in gates.values()), default=DEFAULT_MAX_BLOCKS)
     if at_handback:
         limit = min(limit, HANDBACK_RETRIES)
@@ -532,14 +534,14 @@ def gate(event: dict[str, Any], environ: Mapping[str, str], stdout: TextIO) -> N
         used = run.blocks
         if not at_handback and run.handback is None and event.get("stop_hook_active") is False:
             used = 0
-        blocks = used + 1 if not passed and used < limit else used
+        blocks = used + 1 if failed and used < limit else used
         if at_handback:
             state[agent_id] = Run(blocks, DENIED if blocks > used else DELIVERED)
-        if not at_handback and not passed:
+        if not at_handback and failed:
             state[agent_id] = Run(blocks, run.handback)
         write_state(directory / STATE, state)
-        result = {"ticket": key, "ran_at": now(), "repo": str(repos[0]), "passed": passed}
-        result |= {"blocks": blocks, "commands": commands}
+        result: dict[str, Any] = {"ticket": key, "ran_at": now(), "repo": str(repos[0])}
+        result |= {"passed": passed, "blocks": blocks, "commands": commands}
         if skipped:
             result["skipped"] = [{"repo": str(r), "files": f} for r, f in skipped.items()]
         if notes:
@@ -550,7 +552,7 @@ def gate(event: dict[str, Any], environ: Mapping[str, str], stdout: TextIO) -> N
         reason += f"\n\n{note}" if note else ""
         json.dump(deny(reason) if at_handback else {"decision": "block", "reason": reason}, stdout)
         return
-    if passed:
+    if not failed:
         if note:
             json.dump({"systemMessage": note}, stdout)
         return

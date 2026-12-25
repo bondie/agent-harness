@@ -202,7 +202,7 @@ def test_the_gate_runs_only_for_the_implementer(tmp_path, check, agent):
     assert not (tmp_path / "home").exists()
 
 
-def test_a_configured_gate_with_nothing_changed_records_a_pass(tmp_path, check):
+def test_a_configured_gate_with_nothing_changed_is_not_a_pass(tmp_path, check):
     repo = git_repository(tmp_path / "shop")
     configure(repo, [{"cmd": check("lint", 1)}])
     subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True)  # noqa: S603, S607
@@ -210,7 +210,7 @@ def test_a_configured_gate_with_nothing_changed_records_a_pass(tmp_path, check):
     subprocess.run([*commit, "-qm", "init"], check=True)  # noqa: S603
 
     assert gate(tmp_path, finished(tmp_path, repo)) is None
-    assert gates(tmp_path)["passed"] is True
+    assert gates(tmp_path)["passed"] is None
     assert gates(tmp_path)["commands"] == []
 
 
@@ -610,7 +610,7 @@ def test_an_untrusted_repository_alone_runs_nothing(tmp_path):
     assert answer is not None
     assert answer["systemMessage"].startswith(f"The quality gate did not check lib/b.py in {other}")
     result = gates(tmp_path)
-    assert (result["passed"], result["commands"]) == (True, [])
+    assert (result["passed"], result["commands"]) == (None, [])
     assert result["skipped"] == [{"repo": str(other), "files": ["lib/b.py"]}]
     assert result["notes"] == [answer["systemMessage"]]
 
